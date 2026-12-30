@@ -1,0 +1,246 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+import hashlib
+import unittest
+from urllib.parse import urlparse,parse_qs
+from fastapi.testclient import TestClient
+from config import Config
+from engine import Event
+from integration import GatewayError, normalize, Gateway
+from main import create_app
+from queue_state import Queue
+import httpx
+
+CFG=Config('https://smartcount.test','https://infor.test/authorize','https://infor.test/token',
+           'example-client','test-secret','https://infor.test/identity','DEM','SmartCount-Operator',
+           'wmwhse5','https://infor.test/tenant/WM/wmwebservice_rest','https://infor.test/result')
+def rows(*items):
+    return [dict(taskdetailkey=f'T{i}',tasktype='CC',status='0',whseid='wmwhse5',fromloc=loc,fromid=lpn,
+                 sku='SK001',storerkey='TEST',lot='LOT1',uom='6',packkey='1-20',qty=10)
+            for i,(loc,lpn) in enumerate(items,1)]
+
+class FakeGateway:
+    def __init__(self,source):
+        self.source=source
+        self.submissions=[]
+        self.fail=False
+        self.denied=False
+        self.accepted=set()
+    def token(self,code,verifier):
+        assert verifier
+        return {'access_token':'delegated-'+code,'token_type':'Bearer','expires_in':3600}
+    def user(self,token):
+        if self.denied:raise GatewayError('Role required',403)
+        suffix=token.removeprefix('delegated-')
+        return suffix,suffix
+    def pull(self,token):return normalize(self.source,CFG.warehouse)
+    def submit(self,token,body):
+        self.submissions.append((token,body))
+        if self.fail:raise GatewayError('Timeout awaiting WMS')
+        self.accepted.add(body['event_id'])
+        return {'event_id':body['event_id'],'accepted':True}
+    def revoke(self,token):pass
+
+USERS=[('u'+str(i),'operator'+str(i),'token'+str(i)) for i in range(1,5)]
+
+class QueueTests(unittest.TestCase):
+    def setUp(self):
+        self.g=FakeGateway(rows(('AR001','L1'),('AR001','L2'),('AR002','L3'),('AR003','L4')))
+        self.q=Queue(self.g,CFG.warehouse)
+        self.u=USERS[0]
+        self.q.pull(self.u)
+    def evt(self,action,st=None,value='',user=None):
+        st=st or {}
+        return self.q.event(Event(action=action,value=value,location=st.get('location'),revision=st.get('revision',0)),user or self.u)
+    def claim(self,user=None,direction='forward'):
+        return self.evt('next',value=direction,user=user)
+    def scan(self,st,value,user=None):return self.evt('scan',st,value,user)
+    def count(self,st,lpns,user=None):
+        for l in lpns:st=self.scan(st,l,user)
+        return self.evt('finish',st,user=user)
+    def test_exact_first_pass_and_summary(self):
+        x=self.claim()
+        self.assertEqual(x['location'],'AR001')
+        x=self.scan(x,'AR001')
+        x=self.count(x,['L2','L1'])
+        self.assertTrue(x['completed'])
+        self.assertEqual(x['completion']['attempts'],1)
+        self.assertEqual(x['completion']['caseCount'],2)
+        self.assertEqual(self.g.submissions[0][0],self.u[2])
+        body=self.g.submissions[0][1]
+        self.assertEqual(body['counted'],['L1','L2'])
+        self.assertNotIn('quantities',body)
+        self.assertEqual(body['operator']['subject'],self.u[0])
+    def test_missing_and_recovered_lostcase(self):
+        x=self.scan(self.claim(),'AR001')
+        x=self.count(x,['L1'])
+        self.assertEqual(x['attempt'],2)
+        x=self.count(x,['L1'])
+        self.assertEqual(x['completion']['moves'][0]['target'],'LOSTCASE')
+        y=self.scan(self.claim(),'AR002')
+        y=self.count(y,['L3','L2'])
+        self.assertEqual(y['attempt'],2)
+        y=self.count(y,['L3','L2'])
+        self.assertEqual(y['completion']['moves'][0]['kind'],'FOUND_FROM_LOSTCASE')
+    def test_fourth_final_mismatch_and_unknown(self):
+        x=self.scan(self.claim(),'AR001')
+        for i,seq in enumerate((['L1'],['L2'],[],['L1','UNKNOWN']),1):
+            x=self.count(x,seq)
+            if i<4:self.assertEqual(x['attempt'],i+1)
+        self.assertTrue(x['completed'])
+        self.assertEqual(x['completion']['attempts'],4)
+        self.assertTrue(any(m['source']=='UNKNOWN' for m in x['completion']['moves']))
+    def test_consecutive_second_third(self):
+        x=self.scan(self.claim(),'AR001')
+        x=self.count(x,['L1'])
+        x=self.count(x,['L2'])
+        x=self.count(x,['L2'])
+        self.assertEqual(x['completion']['attempts'],3)
+    def test_same_cardinality_wrong_lpn_recount(self):
+        x=self.scan(self.claim(),'AR001')
+        x=self.count(x,['L1','L3'])
+        self.assertEqual(x['attempt'],2)
+        x=self.count(x,['L1','L3'])
+        self.assertEqual(x['completion']['attempts'],2)
+        self.assertEqual({m['kind'] for m in x['completion']['moves']},{'MISSING','FOUND_EXTRA'})
+    def test_three_simultaneous_operators_release_stale(self):
+        barrier=Barrier(3)
+        def claim(u):
+            barrier.wait()
+            return self.claim(u)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            states=list(pool.map(claim,USERS[:3]))
+        self.assertEqual({x['location'] for x in states},{'AR001','AR002','AR003'})
+        a,b=states[:2]
+        for action in ('scan','release','finish'):
+            with self.assertRaises(Exception):self.evt(action,a,a['location'],USERS[1])
+        a2=self.scan(a,a['location'],USERS[0])
+        with self.assertRaises(Exception):self.evt('release',a,user=USERS[0])
+        self.evt('release',a2,user=USERS[0])
+        c=self.claim(USERS[3])
+        self.assertEqual(c['location'],a['location'])
+        with self.assertRaises(Exception):self.evt('release',a2,user=USERS[0])
+    def test_resume_preserves_scans(self):
+        a=self.scan(self.claim(),'AR001')
+        a=self.scan(a,'L1')
+        b=self.claim(direction='reverse')
+        self.assertEqual(b['location'],'AR001')
+        self.assertEqual(b['scans'],['L1'])
+        self.assertFalse(b['confirmed'])
+    def test_duplicate_scan_and_wrong_location(self):
+        x=self.claim()
+        with self.assertRaises(Exception):self.scan(x,'AR002')
+        x=self.scan(x,'AR001')
+        x=self.scan(x,'L1')
+        with self.assertRaises(Exception):self.scan(x,'L1')
+    def test_multiple_pulls_dedup_and_no_overwrite(self):
+        a=self.claim()
+        self.g.source=rows(('AR001','L1'),('AR001','L2'),('AR002','L3'),('AR003','L4'),('AR004','L5'))
+        b=self.q.pull(USERS[1])
+        self.assertIn('Added 1',b['message'])
+        self.assertEqual(len(self.q.tasks),5)
+        a=self.scan(a,'AR001')
+        self.assertTrue(a['confirmed'])
+        b=self.q.pull(USERS[1])
+        self.assertIn('Added 0',b['message'])
+    def test_failed_submission_stable_retry(self):
+        self.g.fail=True
+        x=self.scan(self.claim(),'AR001')
+        x=self.count(x,['L1','L2'])
+        self.assertTrue(x['pending'])
+        self.assertFalse(x['completed'])
+        with self.assertRaises(Exception):self.evt('release',x)
+        with self.assertRaises(Exception):self.evt('finish',x)
+        # Another operator can count an unrelated location while pending.
+        b=self.scan(self.claim(USERS[1]),'AR002',USERS[1])
+        b=self.scan(b,'L3',USERS[1])
+        self.g.fail=False
+        x=self.evt('retry',x)
+        self.assertTrue(x['completed'])
+        self.assertEqual(self.g.submissions[0][1],self.g.submissions[1][1])
+        self.assertEqual(self.q.state(USERS[1])['scans'],['L3'])
+    def test_lease_expiry_releases_unfinished(self):
+        x=self.claim()
+        self.q.s['jobs'][x['location']]['touched']-=1900
+        y=self.claim(USERS[1])
+        self.assertEqual(y['location'],x['location'])
+        with self.assertRaises(Exception):self.evt('release',x)
+    def test_unavailable_legacy_admin_actions(self):
+        with self.assertRaises(Exception):self.evt('force_release')
+    def test_empty_location(self):
+        g=FakeGateway(rows(('AR001','')))
+        q=Queue(g,CFG.warehouse)
+        q.pull(self.u)
+        a=q.event(Event(action='next'),self.u)
+        b=q.event(Event(action='scan',location=a['location'],revision=a['revision'],value='AR001'),self.u)
+        c=q.event(Event(action='finish',location=b['location'],revision=b['revision']),self.u)
+        self.assertEqual(c['completion']['caseCount'],0)
+
+class AuthTests(unittest.TestCase):
+    def setUp(self):
+        self.g=FakeGateway(rows(('AR001','L1')))
+        self.app=create_app(CFG,self.g)
+        self.c=TestClient(self.app,base_url=CFG.public_origin,follow_redirects=False)
+        self.headers={'X-SmartCount-Request':'1','Origin':CFG.public_origin}
+    def state_code(self):
+        r=self.c.get('/auth/start')
+        self.assertEqual(r.status_code,303)
+        p=parse_qs(urlparse(r.headers['location']).query)
+        self.assertEqual(p['code_challenge_method'],['S256'])
+        self.assertIn('HttpOnly',r.headers['set-cookie'])
+        return p['state'][0]
+    def login(self):
+        st=self.state_code()
+        r=self.c.get('/auth/callback',params={'code':'infor-user','state':st})
+        self.assertEqual(r.status_code,303,r.text)
+        return st
+    def test_infor_identity_and_protected_workflow(self):
+        self.assertEqual(self.c.get('/state').status_code,401)
+        self.assertEqual(self.c.get('/').headers['location'],'/auth/start')
+        self.login()
+        self.assertEqual(self.c.get('/state').json()['username'],'infor-user')
+        self.assertEqual(self.c.post('/pull').status_code,403)
+        self.assertEqual(self.c.post('/pull',headers=self.headers).status_code,200)
+        self.assertEqual(self.c.post('/event',headers=self.headers,json={'action':'next'}).json()['location'],'AR001')
+        self.assertEqual(self.c.post('/logout',headers=self.headers).status_code,200)
+        self.assertEqual(self.c.get('/state').status_code,401)
+    def test_forged_identity_rejected(self):
+        r=self.c.get('/state?username=admin',headers={'X-MS-CLIENT-PRINCIPAL':'fake','X-User':'admin'})
+        self.assertEqual(r.status_code,401)
+    def test_state_binding_replay_and_role_denial(self):
+        st=self.state_code()
+        self.assertEqual(self.c.get('/auth/callback',params={'code':'u','state':'fake'}).status_code,400)
+        self.assertEqual(self.c.get('/auth/callback',params={'code':'u','state':st}).status_code,400)
+        st=self.state_code();self.g.denied=True
+        self.assertEqual(self.c.get('/auth/callback',params={'code':'u','state':st}).status_code,403)
+        self.assertEqual(self.c.get('/state').status_code,401)
+    def test_cross_origin_and_no_admin_routes(self):
+        self.login()
+        self.assertEqual(self.c.post('/pull',headers={'X-SmartCount-Request':'1','Origin':'https://other.test'}).status_code,403)
+        self.assertEqual(self.c.get('/users').status_code,404)
+        self.assertEqual(self.c.get('/integration').status_code,404)
+    def test_no_credentials_in_ui(self):
+        self.login()
+        r=self.c.get('/')
+        self.assertEqual(r.status_code,200)
+        self.assertNotIn('test-secret',r.text)
+        self.assertNotIn('delegated-infor-user',r.text)
+
+class GatewayTests(unittest.TestCase):
+    def test_wms_api_filter_and_delegated_token(self):
+        def handler(req):
+            import json
+            self.assertEqual(req.headers['Authorization'],'Bearer abc')
+            self.assertTrue(req.url.path.endswith('/wmwhse5/tasks/list'))
+            self.assertEqual(json.loads(req.content),{'tasktype':'CC','status':'0'})
+            return httpx.Response(200,json=rows(('AR001','L1')))
+        g=Gateway(CFG,httpx.Client(transport=httpx.MockTransport(handler)))
+        self.assertEqual(g.pull('abc')['T1']['fromid'],'L1')
+    def test_ack_required(self):
+        g=Gateway(CFG,httpx.Client(transport=httpx.MockTransport(lambda req:httpx.Response(200,json={'accepted':True,'event_id':'wrong'}))))
+        with self.assertRaises(GatewayError):g.submit('abc',{'event_id':'expected'})
+    def test_invalid_tasks_rejected(self):
+        invalid=rows(('AR001','L1'));invalid[0]['status']='90'
+        with self.assertRaises(GatewayError):normalize(invalid,CFG.warehouse)
+
+if __name__=='__main__':unittest.main()

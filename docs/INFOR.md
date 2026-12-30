@@ -1,0 +1,89 @@
+# Infor OS / ION setup
+
+## 1. Register the application in Infor
+An authorized tenant administrator creates a Non-Infor application in Infor OS Portal → Applications → Add Application. Display name: SmartCount. URL: the Azure application HTTPS URL. Select New Window for first deployment; this remains an Infor application icon. Same Screen can be evaluated once tenant framing/SSO policies are verified. Do not pass identity through URL parameters.
+Official guide: https://docs.infor.com/inforos/2024.x/en-us/useradminlib_cloud/inforospag/lsm1436532874794.html
+
+## 2. Delegated Infor identity / OAuth
+In API Gateway → Authorized Apps, create a Web application for SmartCount. Configure the **exact** callback:
+`https://YOUR-APP.azurewebsites.net/auth/callback`.
+Assign only the necessary API permissions and the agreed operator security role. Do not use a backend service account for interactive operators.
+
+Configure Azure app settings using the approved tenant .ionapi metadata:
+- `INFOR_CLIENT_ID`: ci
+- `INFOR_CLIENT_SECRET`: cs (secret)
+- `INFOR_AUTHORIZE_URL`: pu + oa
+- `INFOR_TOKEN_URL`: pu + ot
+- `INFOR_REVOKE_URL`: pu + or, optional; validate token revocation contract
+- `INFOR_TENANT`: ti
+- `INFOR_OPERATOR_ROLE`: exact authorized security role
+- `SMARTCOUNT_ORIGIN`: public HTTPS app origin, no path
+- `INFOR_SCOPE`: tenant-approved OAuth scope when required
+- `INFOR_PKCE`: true by default; verify S256 support for the tenant's confidential Web app. Only if unsupported and approved, set false for the registered confidential code flow.
+
+The app redirects to Infor's authorization server, exchanges an authorization code on the server, verifies browser-bound single-use state and PKCE (when enabled), and uses the delegated token. An existing Infor IdP session may avoid a second credential prompt, subject to consent, MFA and browser/tenant policy. When the access token expires, reconnect with Infor. There is no SmartCount username/password. App sign-out removes its session and attempts token revocation if configured; it is not a tenant-wide single logout.
+
+**Identity endpoint (must be configured and approved).** Set `INFOR_IDENTITY_URL` to an approved HTTPS ION endpoint that returns the authenticated caller identity using the token validated by ION, including trusted tenant and role claims. It must never accept a caller-supplied username or return arbitrary user identities. Required normalized response:
+```json
+{
+  "subject": "stable-infor-identity-guid",
+  "username": "operator.name",
+  "tenant": "YOUR-TENANT",
+  "roles": ["SmartCount-Operator"]
+}
+```
+An API mapping/adapter may be needed if your Infor service returns a different profile schema. This sample contract is NOT a claim that the tenant already exposes this endpoint. Confirm the actual profile/role endpoint and map to this contract. The app rejects missing/wrong tenant, roles and malformed identities.
+
+Official references:
+- https://docs.infor.com/inforos/2026.x/en-us/useradminlib_cloud/apigatewayag_cloud/lpa1489500371574.html
+- https://docs.infor.com/inforos/2026.10/en-us/useradminlib_cloud/apigatewayag_cloud/yxr1513709459469.html
+- https://docs.infor.com/inforos/2026.x/en-us/useradminlib_cloud/apigatewayag_cloud/yoo1513709963792.html
+
+## 3. WMS task pull
+The supplied SCE-WM-REST-API.json specifies `POST /{warehouse}/tasks/list`, returning TaskDetailDTO[]. Set `WMS_BASE_URL` to the approved gateway suite prefix, before the warehouse path. Typically the suffix is `/WM/wmwebservice_rest`. The previously used tenant URL and credentials are not included in this repository.
+`WMS_WAREHOUSE=wmwhse5` is the earlier test warehouse; confirm before deploying.
+
+Request:
+```json
+{"tasktype":"CC","status":"0"}
+```
+The app validates task key, pending status, CC type, warehouse, location and LPN. The API must return the complete eligible list (not a silently truncated page); current tested cap is 5,000 task rows. Test pagination/limits with the tenant. The app does not make any WMS status change at pull.
+
+## 4. WMS final submission — required mapping
+`WMS_RESULT_URL` must be an approved **location-level HTTPS receiver** via ION API Gateway/custom WMS endpoint. It must execute the actual WMS transaction under delegated operator authorization. The existing source only sent a location.completed event to a Postman mock, and the known NSPRFTCC01/02 quantity-oriented procedures are not enough evidence to safely implement missing/extra/unknown LPN movements. The app therefore does **not** guess those actions or call procedures with fabricated quantities.
+
+Request example (fictional task IDs / LPNs):
+```json
+{
+  "event": "location.completed",
+  "event_id": "stable-sha256-event-id",
+  "warehouse": "wmwhse5",
+  "operator": {"subject":"stable-infor-identity-guid","username":"operator.name"},
+  "count": 2,
+  "tasks": [
+    {"taskdetailkey":"T1","fromloc":"AR001","fromid":"L1","tasktype":"CC","status":"0","sku":"SK001","storerkey":"TEST","lot":"LOT1","uom":"6","packkey":"1-20","qty":"10","editdate":"","whseid":"wmwhse5"},
+    {"taskdetailkey":"T2","fromloc":"AR001","fromid":"L2","tasktype":"CC","status":"0","sku":"SK001","storerkey":"TEST","lot":"LOT1","uom":"6","packkey":"1-20","qty":"10","editdate":"","whseid":"wmwhse5"}
+  ],
+  "location": "AR001",
+  "attempts": 2,
+  "counted": ["L1"],
+  "missing": ["L2"],
+  "found": {},
+  "moves": [{"kind":"MISSING","id":"L2","source":"AR001","target":"LOSTCASE","locked":true}],
+  "history": [
+    {"scans":["L1"],"quantities":{},"missing":["L2"],"extra":[]},
+    {"scans":["L1"],"quantities":{},"missing":["L2"],"extra":[]}
+  ],
+  "batch_ids": [1]
+}
+```
+Source task qty is metadata only, not operator counted qty. The receiver must derive the correct WMS operation or reject the event if unsupported. It must verify the actual token identity against operator fields, enforce warehouse permissions, reconcile current task and LPN state including changed/new tasks, safely handle missing/extra/unknown/LOSTCASE, atomically complete the relevant location or support reliable reconciliation, and persist idempotency in WMS/integration infrastructure (not in SmartCount). Use `Idempotency-Key` header and matching `event_id`.
+
+Only after the complete WMS transaction has committed, return:
+```json
+{"event_id":"stable-sha256-event-id","accepted":true}
+```
+An HTTP 200 alone is not accepted. If the outcome is unclear, retry using the same event ID and reconcile before counting again. Never point this at a generic REST API merely to make the app report success.
+
+## 5. Pilot acceptance
+Use DEM/test WMS only at first. Test with the real delegated operator, including permissions, expired session, 3 simultaneous claims, exact match, consecutive recounts, fourth-pass final, missing to LOSTCASE, recovered LPN, extra known, extra unknown, empty location, duplicate task pull, delayed acknowledgement, response lost after commit, and restart/recovery. Verify WMS task status/inventory/history after each. Avoid native RF on the same tasks during the pilot.
