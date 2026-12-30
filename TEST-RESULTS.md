@@ -1,5 +1,5 @@
 # Verification
-- 40 offline Python regression tests passed (mock Infor/ION/WMS; no live WMS calls).
+- 54 offline Python regression tests passed (mock Infor/ION/WMS; no live WMS calls).
 - Original apply() comparison: only Admin-related message/exception helper and local-completion wording changed; counting and recount algorithms unchanged.
 - JavaScript syntax check passed with node --check.
 - No SQLite imports or database creation in runtime source.
@@ -17,3 +17,5 @@
 - Fixed operator test mode: five labels tested sequentially, all concurrent and arbitrary selections rejected, selection before any warehouse read, unique locations reserved, sign-out makes the next test operator available, identity API not required, outbound mode rejected.
 
 - Warehouse API mapping: optional database-name prefix validated; full API paths tested with mock responses for two warehouse codes, short whseid preserved, blank LPN exclusion retained; legacy short-code path remains supported. Live tenant retest pending.
+
+- Optional direct DEM procedure path: offline mocked tests for exact original task key, verified caller, unchanged per-task inbound quantity, full database path, inventory/task revalidation, procedure order, failure/no replay, partial outcome hold, task acknowledgement/status verification, and verified login before operator label selection. Live API inventory response, identity endpoint, task status and end-to-end acceptance remain outstanding.

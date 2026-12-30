@@ -55,11 +55,11 @@ The app validates task key, pending status, CC type, warehouse, location and LPN
 ## 4. Inbound-only testing (default)
 Set `SMARTCOUNT_READ_ONLY=true`. `WMS_RESULT_URL` is unused and can be left empty. Count and recount results are simulated in RAM, clearly marked not posted. No WMS result is transmitted.
 
-## 5. Matched-only outbound pilot
+## 5. Matched-only outbound via approved receiver
 After confirming the receiver contract in DEM, set `SMARTCOUNT_READ_ONLY=false`, `SMARTCOUNT_MATCHED_ONLY=true`, and `WMS_RESULT_URL` to the approved receiver. Exact membership of all eligible nonblank LPN tasks is required, including no missing/found/movements. A variance defers the whole location locally: no partial task submission, LOSTCASE adjustment, or unknown-LPN transaction. A fresh pull may fetch those tasks again. The receiver must revalidate current WMS tasks and the delegated operator.
 
-## 6. WMS final submission — required mapping for future live mode
-`WMS_RESULT_URL` must be an approved **location-level HTTPS receiver** via ION API Gateway/custom WMS endpoint. It must execute the actual WMS transaction under delegated operator authorization. The existing source only sent a location.completed event to a Postman mock, and the known NSPRFTCC01/02 quantity-oriented procedures are not enough evidence to safely implement missing/extra/unknown LPN movements. The app therefore does **not** guess those actions or call procedures with fabricated quantities.
+## 6. WMS final submission via approved receiver
+`WMS_RESULT_URL` must be an approved **location-level HTTPS receiver** via ION API Gateway/custom WMS endpoint. It must execute the actual WMS transaction under delegated operator authorization. The original receiver integration sent a location.completed event to a Postman mock. The optional direct DEM pilot in section 8 now supports the confirmed matched-task procedures, but those procedures are not evidence for missing/extra/unknown LPN movements. The app therefore does **not** guess those actions or call procedures with fabricated quantities.
 
 Request example (fictional task IDs / LPNs):
 ```json
@@ -96,3 +96,16 @@ An HTTP 200 alone is not accepted. If the outcome is unclear, retry using the sa
 
 ## 7. Pilot acceptance
 Use DEM/test WMS only at first. Test with the real delegated operator, including permissions, expired session, 3 simultaneous claims, exact match, consecutive recounts, fourth-pass final, missing to LOSTCASE, recovered LPN, extra known, extra unknown, all-blank LPN response, mixed valid/blank LPN response, duplicate task pull, delayed acknowledgement, response lost after commit, and restart/recovery. Verify WMS task status/inventory/history after each. Avoid native RF on the same tasks during the pilot.
+
+## 8. Direct DEM procedure pilot (optional, not production)
+Manual DEM validation confirmed NSPRFTCC01 and NSPRFTCC02 with the same input shape. The direct adapter preserves the original task keys, lot, owner, SKU, location, LPN, pack key, UOM and quantity. It uses the authenticated caller returned by the existing approved identity endpoint, never the label or the task creator. There is no operator quantity field. Use this only with an approved LPN-presence-only procedure, and only in an isolated DEM warehouse with no simultaneous native RF or inventory changes.
+
+Start with the existing inbound-only settings untouched. Before enabling the pilot, verify:
+- The approved identity endpoint responds to the delegated token with subject, username, tenant and (when required) roles in the existing profile contract. Inbound label mode alone does not prove caller identity.
+- GET /{warehouse}/inventory/{lot}/{loc}/{id} returns the LotxLocxIDDTO fields lot, loc, id, sku, storerkey, whseid, qty matching the original task and verified current stock. Full database-name prefix applies to every warehouse endpoint.
+- GET /{warehouse}/tasks/{taskdetailkey} returns the original pending task and the exact status code after a successful test post. Set WMS_COMPLETED_TASK_STATUS to the actual completed code (not the display label, not pending 0 or active 1).
+- NSPRFTCC01 resultSet matches documented sample fields loc/uom/PackKey/Qty; NSPRFTCC02 resultSet returns taskkey. Verify the Cycle Count and Cycle Count Detail records in WMS.
+
+Only when the above checks are confirmed and approved, set SMARTCOUNT_DIRECT_WMS_PILOT=true, SMARTCOUNT_READ_ONLY=false, SMARTCOUNT_MATCHED_ONLY=true, INFOR_IDENTITY_URL to the verified endpoint, and WMS_COMPLETED_TASK_STATUS to the verified code. SMARTCOUNT_OPERATOR_SELECTION=true may be retained for display labels: actual Infor identity is verified at authentication and rechecked at posting; only one label can be active. INFOR_ALLOW_ALL_AUTHENTICATED follows the previously approved role policy. WMS_RESULT_URL is not used in direct mode. Keep previously configured warehouse prefix/allowlist unchanged.
+
+The adapter re-pulls and compares the pending nonblank-LPN tasks at the location, checks current inventory quantity equals original positive task quantity, verifies task identity and inventory again before each write, verifies both procedure acknowledgements, checks completed task status, and confirms inventory quantity remains unchanged. Missing/unknown/extra LPN variance never posts. Duplicate tasks for the same inventory identity or missing metadata are blocked. The two procedures do not provide a proven atomic, idempotent transaction across multiple tasks. The adapter stops on any ambiguous result after a write and does not repeat an attempted task in the current process. A partial location can have completed WMS tasks; review each task and count-detail record manually. Do not restart/redeploy or clear the queue until any unresolved result is reconciled. After a crash, reconcile the WMS task and CC records before restarting counting. These are DEM pilot limitations; production requires a server-side transactional/reconciliation design with durable idempotency, not a volatile set. No automatic LOSTCASE or unknown LPN action is added.

@@ -48,7 +48,7 @@ class Queue:
                     taskLabel='CC-'+str(1001+sorted(set(self.inventory)-{'LOSTCASE'}).index(loc)) if loc else '',
                     rfLocations=[],completed=summary is not None,completion=summary,
                     escalated=False,routeDone=self.pulled and not self._active(),
-                    pulled=self.pulled,pending=loc in self.pending,held=len(self.held),
+                    pulled=self.pulled,pending=loc in self.pending,reviewRequired=bool(self.pending.get(loc,{}).get('review_required')),held=len(self.held),
                     deferredCount=sum(bool(r.get('deferred')) for r in self.s['results']),
                     message=message or self.message,confirmed=job.get('confirmed',False),
                     scans=list(job.get('scans',[])),attempt=job.get('attempt',1))
@@ -57,7 +57,7 @@ class Queue:
         with self.lock:
             self._expire()
             loc=next((l for l,j in self.s['jobs'].items() if j['owner']==user[0]),None)
-            return self._view(user,loc,'Resume your existing count.' if loc else self.message)
+            return self._view(user,loc,self.pending.get(loc,{}).get('review_required') or ('Resume your existing count.' if loc else self.message))
 
     def _add(self,incoming,revision,reset=False):
         # Build all changes in a temporary copy; validation errors never
@@ -130,8 +130,10 @@ class Queue:
         # Never recompute the final count or change its event ID on retry.
         try:
             self.gateway.submit(user[2],pending['body'])
-        except GatewayError:
+        except GatewayError as exc:
             self.s['jobs'][loc]['touched']=time.monotonic()
+            if exc.review_required:
+                pending['review_required']=str(exc)
             raise
         # Merge only the acknowledged result and its movement deltas into
         # the current queue; other operators' intervening scans stay intact.
@@ -158,7 +160,7 @@ class Queue:
             if not self.pulled: raise HTTPException(409,'Pull cycle count tasks first.')
             if event.action=='next':
                 own=next((l for l,j in self.s['jobs'].items() if j['owner']==subject),None)
-                if own in self.pending: return self._view(user,own,'WMS acknowledgement pending. Retry submission.')
+                if own in self.pending: return self._view(user,own,self.pending[own].get('review_required') or 'WMS acknowledgement pending. Retry submission.')
                 new=Event(action='select',value=own) if own else event
                 s=copy.deepcopy(self.s)
                 s['location']=None
@@ -174,9 +176,11 @@ class Queue:
             check(job is not None and job['owner']==subject and job['revision']==event.revision,
                   'Location changed. Choose a direction to resume your own count.')
             if loc in self.pending:
+                if self.pending[loc].get('review_required'):
+                    return self._view(user,loc,self.pending[loc]['review_required'])
                 check(event.action=='retry','WMS acknowledgement pending. Retry submission; do not recount or release.')
                 try: return self._submit(user,loc)
-                except GatewayError as exc: return self._view(user,loc,str(exc)+' Retry submission.')
+                except GatewayError as exc: return self._view(user,loc,str(exc)+('' if exc.review_required else ' Retry submission.'))
             check(event.action!='retry','No pending WMS submission.')
             # An unacknowledged movement reserves the affected LPNs globally
             # until reconciliation, so another location cannot post them.
@@ -226,7 +230,7 @@ class Queue:
                 # may retry. UI gets a pending state even on failed delivery.
                 try: return self._submit(user,loc)
                 except GatewayError as exc:
-                    return self._view(user,loc,str(exc)+' Retry submission.')
+                    return self._view(user,loc,str(exc)+('' if exc.review_required else ' Retry submission.'))
             self.s=s
             self.rev+=1
             self._touch(s['location'])

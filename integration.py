@@ -1,5 +1,5 @@
 """Delegated Infor ION API calls. No credentials/data written to disk."""
-import re, json
+import re, json, threading
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from urllib.parse import quote
@@ -33,13 +33,16 @@ def is_fully_matched(body,warehouse):
             and set(counted)==expected)
 
 class GatewayError(Exception):
-    def __init__(self, message, status=502):
+    def __init__(self, message, status=502, review_required=False):
         super().__init__(message)
         self.status=status
+        self.review_required=review_required
 
 class Gateway:
     def __init__(self, cfg, client=None):
         self.cfg=cfg
+        self._direct_lock=threading.RLock()
+        self._attempted=set()
         self.client=client or httpx.Client(timeout=httpx.Timeout(20,connect=5),follow_redirects=False,trust_env=False)
 
     def for_warehouse(self, warehouse):
@@ -82,19 +85,24 @@ class Gateway:
             raise GatewayError('Infor identity response is missing a valid user identity.')
         return subject,name
 
+    def _warehouse_url(self):
+        api_warehouse=self.cfg.warehouse_api_prefix+self.cfg.warehouse
+        return f'{self.cfg.wms_base}/{quote(api_warehouse,safe="")}'
+
     def pull(self, token):
         # SCE-WM-REST-API.json: POST /{warehouse}/tasks/list -> TaskDetailDTO[]
         # Some tenants require the full database name in the API path,
         # but return the short warehouse code in TaskDetailDTO.whseid.
-        api_warehouse=self.cfg.warehouse_api_prefix+self.cfg.warehouse
-        url=f'{self.cfg.wms_base}/{quote(api_warehouse,safe="")}/tasks/list'
+        url=self._warehouse_url()+"/tasks/list"
         rows=self._json('POST',url,json={'tasktype':'CC','status':'0'},headers={'Authorization':'Bearer '+token})
         return normalize(rows,self.cfg.warehouse)
 
     def submit(self,token,body):
-        if self.cfg.read_only or self.cfg.operator_selection: raise GatewayError('Inbound-only mode: WMS submission disabled.',403)
+        if self.cfg.read_only or (self.cfg.operator_selection and not self.cfg.direct_pilot): raise GatewayError('Inbound-only mode: WMS submission disabled.',403)
         if self.cfg.matched_only and not is_fully_matched(body,self.cfg.warehouse):
             raise GatewayError('Matched-only mode: variance or incomplete task snapshot cannot be submitted.',403)
+        if self.cfg.direct_pilot:
+            return self._submit_direct(token,body)
         # Approved location-level receiver must map LPN presence/variance
         # into WMS transactions, revalidate the WMS snapshot, and deduplicate
         # the stable event ID. No guessed inventory adjustment is executed.
@@ -103,6 +111,99 @@ class Gateway:
         if not isinstance(ack,dict) or ack.get('event_id')!=body['event_id'] or ack.get('accepted') is not True:
             raise GatewayError('WMS completion was not acknowledged. Count is retained for retry.')
         return ack
+
+    def _inventory_quantity(self, token, task):
+        path='/inventory/'+'/'.join(quote(task[k],safe='') for k in ('lot','fromloc','fromid'))
+        row=self._json('GET',self._warehouse_url()+path,headers={'Authorization':'Bearer '+token})
+        if not isinstance(row,dict):
+            raise GatewayError('Unexpected inventory response.',review_required=True)
+        fields={'lot':'lot','loc':'fromloc','id':'fromid','sku':'sku','storerkey':'storerkey'}
+        if any(str(row.get(k,'')).strip()!=task[v] for k,v in fields.items()) or str(row.get('whseid','')).lower()!=self.cfg.warehouse.lower():
+            raise GatewayError('Inventory identity differs from the original LPN task.',review_required=True)
+        try:
+            live=Decimal(str(row.get('qty')))
+            expected=Decimal(task['qty'])
+            if not live.is_finite() or live!=expected or live<=0: raise InvalidOperation
+        except (InvalidOperation,TypeError,ValueError,KeyError):
+            raise GatewayError('Current WMS quantity differs from the original positive task quantity.',review_required=True)
+        return live
+
+    def _submit_direct(self, token, body):
+        # DEM-only opt-in, never substitute a test label for the actual caller.
+        # Each WMS task is an independent two-procedure write; a partially
+        # committed location requires manual reconciliation, not automatic retry.
+        if (self.cfg.read_only or not self.cfg.matched_only or
+            not self.cfg.completed_task_status or self.cfg.completed_task_status in ('0','1') or
+            not is_fully_matched(body,self.cfg.warehouse)):
+            raise GatewayError('Direct procedure pilot requires fully matched tasks and completed-status configuration.',403,True)
+        with self._direct_lock:
+            subject,caller=self.user(token)
+            operator=body.get('operator',{})
+            if not isinstance(operator,dict) or operator.get('subject')!=subject or (
+                    not self.cfg.operator_selection and operator.get('username')!=caller):
+                raise GatewayError('Verified Infor caller does not match the count session.',403,True)
+            tasks=sorted(body['tasks'],key=lambda t:t['taskdetailkey'])
+            keys={t['taskdetailkey'] for t in tasks}
+            if keys & self._attempted:
+                raise GatewayError('A procedure write was already attempted for these tasks. Reconcile in WMS.',409,True)
+            required=('taskdetailkey','storerkey','sku','lot','fromloc','fromid','qty','packkey','uom','editdate')
+            identities=set()
+            for t in tasks:
+                if any(not isinstance(t.get(k),str) or not t[k].strip() for k in required):
+                    raise GatewayError('Required original task metadata is missing. Review in WMS.',409,True)
+                identity=tuple(t[k] for k in ('lot','fromloc','fromid'))
+                if identity in identities:
+                    raise GatewayError('Duplicate inventory identity in the same count. Review in WMS.',409,True)
+                identities.add(identity)
+            # Verify the complete current location snapshot before any write.
+            live={k:v['original'] for k,v in self.pull(token).items() if v['fromloc']==body['location']}
+            if set(live)!=keys or any(live[t['taskdetailkey']]!=t for t in tasks):
+                raise GatewayError('Pending WMS tasks changed since pull. Review the location in WMS.',409,True)
+            for t in tasks: self._inventory_quantity(token,t)
+            headers={'Authorization':'Bearer '+token}
+            for t in tasks:
+                key=t['taskdetailkey']
+                try:
+                    # Recheck this task and inventory just before each write.
+                    current=self._json('GET',self._warehouse_url()+'/tasks/'+quote(key,safe=''),headers=headers)
+                    if (not isinstance(current,dict) or str(current.get('whseid','')).lower()!=self.cfg.warehouse.lower()
+                        or normalize([current],self.cfg.warehouse).get(key,{}).get('original')!=t):
+                        raise GatewayError('Original task changed before posting.',409,True)
+                    self._inventory_quantity(token,t)
+                    payload={'caller':caller,'jsonParameters':{
+                        'taskdetailkey':key,'storerkey':t['storerkey'],'sku':t['sku'],'lot':t['lot'],
+                        'loc':t['fromloc'],'chkdigit':'','id':t['fromid'],'qty':t['qty'],
+                        'packkey':t['packkey'],'uom':t['uom'],'itrnkey':'','transactionkey':''}}
+                    self._attempted.add(key)
+                    a=self._json('POST',self._warehouse_url()+'/sproceduremaps/json/NSPRFTCC01',headers=headers,json=payload)
+                    results=a.get('resultSet') if isinstance(a,dict) else None
+                    if (not isinstance(a,dict) or str(a.get('returnCode'))!='1' or not isinstance(results,list)
+                            or len(results)!=1 or not isinstance(results[0],dict)):
+                        raise GatewayError('Count-detail creation was not acknowledged.')
+                    r=results[0]
+                    try:
+                        if (str(r.get('loc','')).strip()!=t['fromloc'] or str(r.get('uom','')).strip()!=t['uom']
+                                or str(r.get('PackKey','')).strip()!=t['packkey'] or Decimal(str(r.get('Qty')))!=Decimal(t['qty'])):
+                            raise InvalidOperation
+                    except (InvalidOperation,ValueError,TypeError):
+                        raise GatewayError('Count-detail acknowledgement differs from the submitted task.')
+                    b=self._json('POST',self._warehouse_url()+'/sproceduremaps/json/NSPRFTCC02',headers=headers,json=payload)
+                    results=b.get('resultSet') if isinstance(b,dict) else None
+                    if (not isinstance(b,dict) or str(b.get('returnCode'))!='1' or not isinstance(results,list)
+                            or len(results)!=1 or not isinstance(results[0],dict) or str(results[0].get('taskkey'))!=key):
+                        raise GatewayError('Posting acknowledgement does not match the original task key.')
+                    completed=self._json('GET',self._warehouse_url()+'/tasks/'+quote(key,safe=''),headers=headers)
+                    if (not isinstance(completed,dict) or str(completed.get('taskdetailkey'))!=key
+                        or str(completed.get('whseid','')).lower()!=self.cfg.warehouse.lower()
+                        or str(completed.get('status'))!=self.cfg.completed_task_status):
+                        raise GatewayError('WMS task completion could not be verified.')
+                    self._inventory_quantity(token,t)
+                except GatewayError as exc:
+                    if self._attempted.intersection(keys):
+                        raise GatewayError('Procedure outcome may be partial or unconfirmed. Verify task '+key+
+                                           ' and all location tasks in WMS before continuing.',409,True) from exc
+                    raise
+            return {'event_id':body['event_id'],'accepted':True}
 
     def revoke(self,token):
         if self.cfg.revoke_url:

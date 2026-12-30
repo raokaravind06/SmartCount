@@ -426,10 +426,167 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(clients[5].post('/operator',headers=self.headers,json={'operator':'Operator 1'}).status_code,200)
         self.assertEqual(self.g.submissions,[])
 
+    def test_direct_pilot_label_requires_verified_identity_before_selection(self):
+        cfg=replace(CFG,operator_selection=True,direct_pilot=True,read_only=False,matched_only=True,
+                    completed_task_status='90')
+        app=create_app(cfg,self.g)
+        self.c=TestClient(app,base_url=CFG.public_origin,follow_redirects=False)
+        self.g.denied=True
+        st=self.state_code()
+        self.assertEqual(self.c.get('/auth/callback',params={'code':'user','state':st}).status_code,403)
+        self.g.denied=False
+        self.login()
+        st=self.c.get('/state').json()
+        self.assertTrue(st['directPilot'])
+        self.assertFalse(st['operatorSelected'])
+        self.assertEqual(self.c.post('/operator',headers=self.headers,json={'operator':'Operator 1'}).status_code,200)
+        self.assertEqual(self.c.post('/warehouse',headers=self.headers,json={'warehouse':'wmwhse5'}).status_code,200)
+
     def test_test_operator_mode_cannot_start_outbound(self):
         app=create_app(replace(CFG,operator_selection=True,read_only=False),self.g)
         c=TestClient(app,base_url=CFG.public_origin)
         self.assertEqual(c.get('/health').status_code,503)
+
+class DirectPilotTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg=replace(CFG,matched_only=True,direct_pilot=True,completed_task_status='90',
+                         operator_selection=True,warehouse_api_prefix='EXAMPLE_SCE_0_')
+        self.source=rows(('AR001','L1'),('AR001','L2'))
+        for i,t in enumerate(self.source):
+            t['editdate']='2026-12-30T12:30:00.000+00:00'
+            t['qty']=22 if i==0 else 56
+        self.inventory={}
+        for t in self.source:
+            self.inventory[t['fromid']]=dict(lot=t['lot'],loc=t['fromloc'],id=t['fromid'],sku=t['sku'],
+                                            storerkey=t['storerkey'],qty=t['qty'],whseid='wmwhse5')
+        self.writes=[]
+        self.calls=[]
+        self.fail_create=False
+        self.fail_post=False
+        self.fail_second=False
+        self.bad_task_key=False
+        self.fail_status=False
+        self.bad_quantity_ack=False
+        self.g=Gateway(self.cfg,httpx.Client(transport=httpx.MockTransport(self.handler)))
+        snapshot=normalize(self.source,'wmwhse5')
+        self.body={'event':'location.completed','event_id':'evt1','warehouse':'wmwhse5','location':'AR001',
+                   'operator':{'subject':'u1','username':'Operator 1'},'count':2,
+                   'counted':['L1','L2'],'moves':[],'missing':[],'found':{},
+                   'tasks':[x['original'] for x in snapshot.values()]}
+    def handler(self,req):
+        import json
+        self.calls.append((req.method,req.url.path))
+        self.assertEqual(req.headers['Authorization'],'Bearer abc')
+        path=req.url.path
+        if path=='/identity':
+            return httpx.Response(200,json={'subject':'u1','username':'actual@example.test',
+                                           'tenant':'DEM','roles':['SmartCount-Operator']})
+        self.assertIn('/EXAMPLE_SCE_0_wmwhse5/',path)
+        if path.endswith('/tasks/list'):
+            return httpx.Response(200,json=[t for t in self.source if t['status']=='0'])
+        if '/inventory/' in path:
+            return httpx.Response(200,json=self.inventory[path.rsplit('/',1)[1]])
+        if '/tasks/' in path:
+            return httpx.Response(200,json=next(t for t in self.source if t['taskdetailkey']==path.rsplit('/',1)[1]))
+        if '/sproceduremaps/json/' in path:
+            p=json.loads(req.content)
+            self.assertEqual(p['caller'],'actual@example.test')
+            q=p['jsonParameters']; key=q['taskdetailkey']
+            t=next(t for t in self.source if t['taskdetailkey']==key)
+            self.assertEqual(q,{'taskdetailkey':key,'storerkey':t['storerkey'],'sku':t['sku'],
+                'lot':t['lot'],'loc':t['fromloc'],'id':t['fromid'],'qty':str(t['qty']),
+                'packkey':t['packkey'],'uom':t['uom'],'chkdigit':'','itrnkey':'','transactionkey':''})
+            proc=path.rsplit('/',1)[1]
+            self.writes.append((proc,key,p))
+            if proc=='NSPRFTCC01':
+                if self.fail_create or (self.fail_second and key=='T2'):
+                    return httpx.Response(200,json={'returnCode':'0','resultSet':[]})
+                return httpx.Response(200,json={'returnCode':'1','resultSet':[{'loc':q['loc'],'uom':q['uom'],
+                    'PackKey':q['packkey'],'Qty':'999' if self.bad_quantity_ack else q['qty']}]})
+            self.assertEqual(proc,'NSPRFTCC02')
+            if self.fail_post:return httpx.Response(500)
+            if not self.fail_status:t['status']='90'
+            return httpx.Response(200,json={'returnCode':'1','resultSet':[{'taskkey':'WRONG' if self.bad_task_key else key}]})
+        self.fail('Unexpected request '+path)
+    def test_two_tasks_post_original_key_and_qty_with_verified_caller(self):
+        self.assertTrue(self.g.submit('abc',self.body)['accepted'])
+        self.assertEqual([(p,k) for p,k,_ in self.writes],
+                         [('NSPRFTCC01','T1'),('NSPRFTCC02','T1'),('NSPRFTCC01','T2'),('NSPRFTCC02','T2')])
+        self.assertEqual([t['status'] for t in self.source],['90','90'])
+        self.assertEqual([self.inventory[x]['qty'] for x in ('L1','L2')],[22,56])
+        with self.assertRaises(GatewayError) as error:self.g.submit('abc',self.body)
+        self.assertTrue(error.exception.review_required)
+        self.assertEqual(len(self.writes),4)
+    def test_changed_inventory_no_procedure_write(self):
+        self.inventory['L2']['qty']=57
+        with self.assertRaises(GatewayError) as error:self.g.submit('abc',self.body)
+        self.assertTrue(error.exception.review_required)
+        self.assertEqual(self.writes,[])
+    def test_changed_task_snapshot_no_write(self):
+        self.source[1]['editdate']='2026-12-30T13:00:00.000+00:00'
+        with self.assertRaises(GatewayError) as error:self.g.submit('abc',self.body)
+        self.assertTrue(error.exception.review_required)
+        self.assertEqual(self.writes,[])
+    def test_identity_mismatch_and_variance_no_write(self):
+        for b in ({**self.body,'operator':{'subject':'other','username':'Operator 1'}},
+                  {**self.body,'counted':['L1','UNKNOWN']},
+                  {**self.body,'missing':['L2']}):
+            with self.assertRaises(GatewayError):self.g.submit('abc',b)
+        self.assertEqual(self.writes,[])
+    def test_create_failure_blocks_post_and_replay(self):
+        self.fail_create=True
+        for i in range(2):
+            with self.assertRaises(GatewayError) as error:self.g.submit('abc',self.body)
+            self.assertTrue(error.exception.review_required)
+        self.assertEqual([(p,k) for p,k,_ in self.writes],[('NSPRFTCC01','T1')])
+    def test_wrong_create_acknowledgement_blocks_post(self):
+        self.bad_quantity_ack=True
+        with self.assertRaises(GatewayError) as error:self.g.submit('abc',self.body)
+        self.assertTrue(error.exception.review_required)
+        self.assertEqual(len(self.writes),1)
+    def test_post_failure_never_retries(self):
+        self.fail_post=True
+        for i in range(2):
+            with self.assertRaises(GatewayError) as error:self.g.submit('abc',self.body)
+            self.assertTrue(error.exception.review_required)
+        self.assertEqual(len(self.writes),2)
+    def test_partial_location_requires_reconciliation(self):
+        self.fail_second=True
+        with self.assertRaises(GatewayError) as error:self.g.submit('abc',self.body)
+        self.assertTrue(error.exception.review_required)
+        self.assertEqual([(p,k) for p,k,_ in self.writes],
+                         [('NSPRFTCC01','T1'),('NSPRFTCC02','T1'),('NSPRFTCC01','T2')])
+        self.assertEqual([t['status'] for t in self.source],['90','0'])
+    def test_wrong_post_acknowledgement_blocks_next_task(self):
+        self.bad_task_key=True
+        with self.assertRaises(GatewayError) as error:self.g.submit('abc',self.body)
+        self.assertTrue(error.exception.review_required)
+        self.assertEqual(len(self.writes),2)
+    def test_completion_not_verified_blocks_next_task(self):
+        self.fail_status=True
+        with self.assertRaises(GatewayError) as error:self.g.submit('abc',self.body)
+        self.assertTrue(error.exception.review_required)
+        self.assertEqual(len(self.writes),2)
+    def test_queue_retains_review_and_rejects_retry(self):
+        self.fail_post=True
+        q=Queue(self.g,'wmwhse5',matched_only=True)
+        user=('u1','Operator 1','abc')
+        q.pull(user)
+        a=q.event(Event(action='next'),user)
+        for action,value in [('scan','AR001'),('scan','L1'),('scan','L2'),('finish','')]:
+            a=q.event(Event(action=action,value=value,location=a['location'],revision=a['revision']),user)
+        self.assertTrue(a['reviewRequired'])
+        self.assertTrue(a['pending'])
+        self.assertFalse(a['completed'])
+        for action in ('retry','release'):
+            a=q.event(Event(action=action,location=a['location'],revision=a['revision']),user)
+            self.assertTrue(a['reviewRequired'])
+        self.assertTrue(q.state(user)['reviewRequired'])
+        self.assertEqual(len(self.writes),2)
+    def test_read_only_direct_pilot_never_writes(self):
+        g=Gateway(replace(self.cfg,read_only=True),self.g.client)
+        with self.assertRaises(GatewayError):g.submit('abc',self.body)
+        self.assertEqual(self.calls,[])
 
 class ConfigTests(unittest.TestCase):
     def test_roleless_mode_explicit_and_default_fail_closed(self):
@@ -465,6 +622,25 @@ class ConfigTests(unittest.TestCase):
             os.environ['SMARTCOUNT_READ_ONLY']='false'
             with self.assertRaisesRegex(ValueError,'WMS_RESULT_URL'): Config.from_env()
 
+
+    def test_direct_pilot_requires_identity_matched_and_completed_status(self):
+        env={'SMARTCOUNT_ORIGIN':'https://smartcount.test','INFOR_AUTHORIZE_URL':'https://infor.test/auth',
+             'INFOR_TOKEN_URL':'https://infor.test/token','INFOR_CLIENT_ID':'client','INFOR_CLIENT_SECRET':'secret',
+             'INFOR_TENANT':'DEM','WMS_WAREHOUSE':'wmwhse5','WMS_BASE_URL':'https://infor.test/wms',
+             'SMARTCOUNT_OPERATOR_SELECTION':'true','SMARTCOUNT_READ_ONLY':'false',
+             'SMARTCOUNT_DIRECT_WMS_PILOT':'true','INFOR_ALLOW_ALL_AUTHENTICATED':'true'}
+        with patch.dict(os.environ,env,clear=True):
+            with self.assertRaisesRegex(ValueError,'WMS_COMPLETED_TASK_STATUS'):Config.from_env()
+            os.environ['WMS_COMPLETED_TASK_STATUS']='90'
+            with self.assertRaisesRegex(ValueError,'INFOR_IDENTITY_URL'):Config.from_env()
+            os.environ['INFOR_IDENTITY_URL']='https://infor.test/user'
+            cfg=Config.from_env()
+            self.assertTrue(cfg.operator_selection)
+            self.assertTrue(cfg.direct_pilot)
+            self.assertFalse(cfg.read_only)
+            self.assertEqual(cfg.submit_url,'')
+            os.environ['SMARTCOUNT_MATCHED_ONLY']='false'
+            with self.assertRaisesRegex(ValueError,'SMARTCOUNT_MATCHED_ONLY'): Config.from_env()
 
     def test_warehouse_api_prefix_config(self):
         env={'SMARTCOUNT_ORIGIN':'https://smartcount.test','INFOR_AUTHORIZE_URL':'https://infor.test/auth',

@@ -20,3 +20,5 @@ Microsoft reference: https://learn.microsoft.com/azure/app-service/quickstart-py
 Server RAM is not durable. Azure deployments, infrastructure maintenance or a restart can terminate active user sessions and lose unsubmitted counts. An uncertain WMS submission after restart must be reconciled against authoritative WMS before counting again. Without WMS-side task reservation/idempotency, scaling or parallel native RF is unsafe. A running instance count of one reduces app collisions, but cannot prevent all overlapping instances during infrastructure events; production requires WMS-side concurrency enforcement.
 
 No database, storage account, SQL connection string, Redis, or Azure resources are required/created by this source.
+
+For the optional direct DEM outbound pilot, follow the prerequisites and explicit opt-in in docs/INFOR.md section 8. Keep it disabled until all pilot checks are satisfied. Do not configure a generic receiver URL for direct mode.

@@ -32,6 +32,8 @@ class Config:
     matched_only: bool = True
     operator_selection: bool = False
     warehouse_api_prefix: str = ''
+    direct_pilot: bool = False
+    completed_task_status: str = ''
 
     @property
     def allowed_warehouses(self):
@@ -66,23 +68,33 @@ class Config:
         if operator_mode_raw not in ('true','false'):
             raise ValueError('Invalid SMARTCOUNT_OPERATOR_SELECTION; use true or false')
         operator_selection=operator_mode_raw=='true'
-        if operator_selection and not read_only:
+        direct_raw=os.getenv('SMARTCOUNT_DIRECT_WMS_PILOT','false').strip().lower()
+        if direct_raw not in ('true','false'):
+            raise ValueError('Invalid SMARTCOUNT_DIRECT_WMS_PILOT; use true or false')
+        direct_pilot=direct_raw=='true'
+        if operator_selection and not read_only and not direct_pilot:
             raise ValueError('SMARTCOUNT_OPERATOR_SELECTION requires SMARTCOUNT_READ_ONLY=true')
         matched_only_raw=os.getenv('SMARTCOUNT_MATCHED_ONLY','true').strip().lower()
         if matched_only_raw not in ('true','false'):
             raise ValueError('Invalid SMARTCOUNT_MATCHED_ONLY; use true or false')
         matched_only=matched_only_raw=='true'
-        submit_url='' if read_only else url('WMS_RESULT_URL')
+        completed_task_status=os.getenv('WMS_COMPLETED_TASK_STATUS','').strip()
+        if direct_pilot and not read_only:
+            if not matched_only:
+                raise ValueError('Direct WMS pilot requires SMARTCOUNT_MATCHED_ONLY=true')
+            if not re.fullmatch(r'[A-Za-z0-9_-]{1,16}',completed_task_status) or completed_task_status in ('0','1'):
+                raise ValueError('Invalid WMS_COMPLETED_TASK_STATUS')
+        submit_url='' if read_only or direct_pilot else url('WMS_RESULT_URL')
         revoke=os.getenv('INFOR_REVOKE_URL','').strip()
         portal=os.getenv('INFOR_PORTAL_ORIGIN','').strip()
         allow_all_raw=os.getenv('INFOR_ALLOW_ALL_AUTHENTICATED','false').strip().lower()
         if allow_all_raw not in ('true','false'):
             raise ValueError('Invalid INFOR_ALLOW_ALL_AUTHENTICATED; use true or false')
         allow_all=allow_all_raw=='true'
-        role='' if allow_all or operator_selection else get('INFOR_OPERATOR_ROLE')
+        role='' if allow_all or (operator_selection and read_only) else get('INFOR_OPERATOR_ROLE')
         return cls(url('SMARTCOUNT_ORIGIN',True),url('INFOR_AUTHORIZE_URL'),url('INFOR_TOKEN_URL'),
-                   get('INFOR_CLIENT_ID'),get('INFOR_CLIENT_SECRET'),'' if operator_selection else url('INFOR_IDENTITY_URL'),
+                   get('INFOR_CLIENT_ID'),get('INFOR_CLIENT_SECRET'),'' if operator_selection and read_only else url('INFOR_IDENTITY_URL'),
                    get('INFOR_TENANT'),role,wh,url('WMS_BASE_URL').rstrip('/'),
                    submit_url,os.getenv('INFOR_SCOPE','').strip(),os.getenv('INFOR_PKCE','true').lower()=='true',
                    https_url(revoke,'INFOR_REVOKE_URL') if revoke else '',
-                   https_url(portal,'INFOR_PORTAL_ORIGIN',True) if portal else '',allow_all,read_only,warehouses,matched_only,operator_selection,warehouse_api_prefix)
+                   https_url(portal,'INFOR_PORTAL_ORIGIN',True) if portal else '',allow_all,read_only,warehouses,matched_only,operator_selection,warehouse_api_prefix,direct_pilot,completed_task_status)
