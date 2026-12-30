@@ -426,20 +426,20 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(clients[5].post('/operator',headers=self.headers,json={'operator':'Operator 1'}).status_code,200)
         self.assertEqual(self.g.submissions,[])
 
-    def test_direct_pilot_label_requires_verified_identity_before_selection(self):
+    def test_direct_pilot_label_uses_oauth_without_identity_endpoint(self):
         cfg=replace(CFG,operator_selection=True,direct_pilot=True,read_only=False,matched_only=True,
-                    completed_task_status='90')
+                    completed_task_status='',identity_url='',allow_all_authenticated=True)
         app=create_app(cfg,self.g)
         self.c=TestClient(app,base_url=CFG.public_origin,follow_redirects=False)
-        self.g.denied=True
-        st=self.state_code()
-        self.assertEqual(self.c.get('/auth/callback',params={'code':'user','state':st}).status_code,403)
-        self.g.denied=False
+        self.g.denied=True  # identity endpoint must not be called
         self.login()
         st=self.c.get('/state').json()
         self.assertTrue(st['directPilot'])
         self.assertFalse(st['operatorSelected'])
         self.assertEqual(self.c.post('/operator',headers=self.headers,json={'operator':'Operator 1'}).status_code,200)
+        self.g.pull_denied=True
+        self.assertEqual(self.c.post('/warehouse',headers=self.headers,json={'warehouse':'wmwhse5'}).status_code,403)
+        self.g.pull_denied=False
         self.assertEqual(self.c.post('/warehouse',headers=self.headers,json={'warehouse':'wmwhse5'}).status_code,200)
 
     def test_test_operator_mode_cannot_start_outbound(self):
@@ -449,8 +449,8 @@ class AuthTests(unittest.TestCase):
 
 class DirectPilotTests(unittest.TestCase):
     def setUp(self):
-        self.cfg=replace(CFG,matched_only=True,direct_pilot=True,completed_task_status='90',
-                         operator_selection=True,warehouse_api_prefix='EXAMPLE_SCE_0_')
+        self.cfg=replace(CFG,matched_only=True,direct_pilot=True,completed_task_status='',
+                         operator_selection=True,warehouse_api_prefix='EXAMPLE_SCE_0_',identity_url='',allow_all_authenticated=True)
         self.source=rows(('AR001','L1'),('AR001','L2'))
         for i,t in enumerate(self.source):
             t['editdate']='2026-12-30T12:30:00.000+00:00'
@@ -470,7 +470,7 @@ class DirectPilotTests(unittest.TestCase):
         self.g=Gateway(self.cfg,httpx.Client(transport=httpx.MockTransport(self.handler)))
         snapshot=normalize(self.source,'wmwhse5')
         self.body={'event':'location.completed','event_id':'evt1','warehouse':'wmwhse5','location':'AR001',
-                   'operator':{'subject':'u1','username':'Operator 1'},'count':2,
+                   'operator':{'subject':'test:'+'a'*43,'username':'Operator 1'},'count':2,
                    'counted':['L1','L2'],'moves':[],'missing':[],'found':{},
                    'tasks':[x['original'] for x in snapshot.values()]}
     def handler(self,req):
@@ -490,7 +490,7 @@ class DirectPilotTests(unittest.TestCase):
             return httpx.Response(200,json=next(t for t in self.source if t['taskdetailkey']==path.rsplit('/',1)[1]))
         if '/sproceduremaps/json/' in path:
             p=json.loads(req.content)
-            self.assertEqual(p['caller'],'actual@example.test')
+            self.assertEqual(p['caller'],'')
             q=p['jsonParameters']; key=q['taskdetailkey']
             t=next(t for t in self.source if t['taskdetailkey']==key)
             self.assertEqual(q,{'taskdetailkey':key,'storerkey':t['storerkey'],'sku':t['sku'],
@@ -508,7 +508,7 @@ class DirectPilotTests(unittest.TestCase):
             if not self.fail_status:t['status']='90'
             return httpx.Response(200,json={'returnCode':'1','resultSet':[{'taskkey':'WRONG' if self.bad_task_key else key}]})
         self.fail('Unexpected request '+path)
-    def test_two_tasks_post_original_key_and_qty_with_verified_caller(self):
+    def test_two_tasks_post_original_key_and_qty_with_blank_caller(self):
         self.assertTrue(self.g.submit('abc',self.body)['accepted'])
         self.assertEqual([(p,k) for p,k,_ in self.writes],
                          [('NSPRFTCC01','T1'),('NSPRFTCC02','T1'),('NSPRFTCC01','T2'),('NSPRFTCC02','T2')])
@@ -570,7 +570,7 @@ class DirectPilotTests(unittest.TestCase):
     def test_queue_retains_review_and_rejects_retry(self):
         self.fail_post=True
         q=Queue(self.g,'wmwhse5',matched_only=True)
-        user=('u1','Operator 1','abc')
+        user=('test:'+'a'*43,'Operator 1','abc')
         q.pull(user)
         a=q.event(Event(action='next'),user)
         for action,value in [('scan','AR001'),('scan','L1'),('scan','L2'),('finish','')]:
@@ -583,6 +583,14 @@ class DirectPilotTests(unittest.TestCase):
             self.assertTrue(a['reviewRequired'])
         self.assertTrue(q.state(user)['reviewRequired'])
         self.assertEqual(len(self.writes),2)
+    def test_optional_completed_status_still_supported(self):
+        g=Gateway(replace(self.cfg,completed_task_status='90'),self.g.client)
+        self.assertTrue(g.submit('abc',self.body)['accepted'])
+        self.assertEqual(len(self.writes),4)
+    def test_unapproved_label_mode_no_write(self):
+        g=Gateway(replace(self.cfg,allow_all_authenticated=False),self.g.client)
+        with self.assertRaises(GatewayError):g.submit('abc',self.body)
+        self.assertEqual(self.calls,[])
     def test_read_only_direct_pilot_never_writes(self):
         g=Gateway(replace(self.cfg,read_only=True),self.g.client)
         with self.assertRaises(GatewayError):g.submit('abc',self.body)
@@ -623,18 +631,19 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'WMS_RESULT_URL'): Config.from_env()
 
 
-    def test_direct_pilot_requires_identity_matched_and_completed_status(self):
+    def test_direct_pilot_label_requires_approved_access_and_matched_only(self):
         env={'SMARTCOUNT_ORIGIN':'https://smartcount.test','INFOR_AUTHORIZE_URL':'https://infor.test/auth',
              'INFOR_TOKEN_URL':'https://infor.test/token','INFOR_CLIENT_ID':'client','INFOR_CLIENT_SECRET':'secret',
              'INFOR_TENANT':'DEM','WMS_WAREHOUSE':'wmwhse5','WMS_BASE_URL':'https://infor.test/wms',
              'SMARTCOUNT_OPERATOR_SELECTION':'true','SMARTCOUNT_READ_ONLY':'false',
              'SMARTCOUNT_DIRECT_WMS_PILOT':'true','INFOR_ALLOW_ALL_AUTHENTICATED':'true'}
         with patch.dict(os.environ,env,clear=True):
-            with self.assertRaisesRegex(ValueError,'WMS_COMPLETED_TASK_STATUS'):Config.from_env()
-            os.environ['WMS_COMPLETED_TASK_STATUS']='90'
-            with self.assertRaisesRegex(ValueError,'INFOR_IDENTITY_URL'):Config.from_env()
-            os.environ['INFOR_IDENTITY_URL']='https://infor.test/user'
             cfg=Config.from_env()
+            self.assertEqual(cfg.identity_url,'')
+            self.assertEqual(cfg.completed_task_status,'')
+            os.environ['INFOR_ALLOW_ALL_AUTHENTICATED']='false'
+            with self.assertRaisesRegex(ValueError,'INFOR_ALLOW_ALL_AUTHENTICATED'):Config.from_env()
+            os.environ['INFOR_ALLOW_ALL_AUTHENTICATED']='true'
             self.assertTrue(cfg.operator_selection)
             self.assertTrue(cfg.direct_pilot)
             self.assertFalse(cfg.read_only)

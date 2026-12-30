@@ -133,15 +133,25 @@ class Gateway:
         # Each WMS task is an independent two-procedure write; a partially
         # committed location requires manual reconciliation, not automatic retry.
         if (self.cfg.read_only or not self.cfg.matched_only or
-            not self.cfg.completed_task_status or self.cfg.completed_task_status in ('0','1') or
+            self.cfg.completed_task_status in ('0','1') or
             not is_fully_matched(body,self.cfg.warehouse)):
-            raise GatewayError('Direct procedure pilot requires fully matched tasks and completed-status configuration.',403,True)
+            raise GatewayError('Direct procedure pilot requires fully matched tasks.',403,True)
         with self._direct_lock:
-            subject,caller=self.user(token)
             operator=body.get('operator',{})
-            if not isinstance(operator,dict) or operator.get('subject')!=subject or (
-                    not self.cfg.operator_selection and operator.get('username')!=caller):
-                raise GatewayError('Verified Infor caller does not match the count session.',403,True)
+            if not isinstance(operator,dict):
+                raise GatewayError('Count session missing.',403,True)
+            if self.cfg.operator_selection:
+                # Operator labels are local to a server-created OAuth session;
+                # they are never asserted as WMS usernames. The API gateway
+                # enforces the real delegated token on every request.
+                if (not self.cfg.allow_all_authenticated or
+                    not re.fullmatch(r'test:[A-Za-z0-9_-]{43}',str(operator.get('subject',''))) or
+                    operator.get('username') not in tuple(f'Operator {i}' for i in range(1,6))):
+                    raise GatewayError('Approved delegated operator session required.',403,True)
+            else:
+                subject,name=self.user(token)
+                if operator.get('subject')!=subject or operator.get('username')!=name:
+                    raise GatewayError('Verified Infor caller does not match the count session.',403,True)
             tasks=sorted(body['tasks'],key=lambda t:t['taskdetailkey'])
             keys={t['taskdetailkey'] for t in tasks}
             if keys & self._attempted:
@@ -170,7 +180,7 @@ class Gateway:
                         or normalize([current],self.cfg.warehouse).get(key,{}).get('original')!=t):
                         raise GatewayError('Original task changed before posting.',409,True)
                     self._inventory_quantity(token,t)
-                    payload={'caller':caller,'jsonParameters':{
+                    payload={'caller':'','jsonParameters':{
                         'taskdetailkey':key,'storerkey':t['storerkey'],'sku':t['sku'],'lot':t['lot'],
                         'loc':t['fromloc'],'chkdigit':'','id':t['fromid'],'qty':t['qty'],
                         'packkey':t['packkey'],'uom':t['uom'],'itrnkey':'','transactionkey':''}}
@@ -192,11 +202,16 @@ class Gateway:
                     if (not isinstance(b,dict) or str(b.get('returnCode'))!='1' or not isinstance(results,list)
                             or len(results)!=1 or not isinstance(results[0],dict) or str(results[0].get('taskkey'))!=key):
                         raise GatewayError('Posting acknowledgement does not match the original task key.')
-                    completed=self._json('GET',self._warehouse_url()+'/tasks/'+quote(key,safe=''),headers=headers)
-                    if (not isinstance(completed,dict) or str(completed.get('taskdetailkey'))!=key
-                        or str(completed.get('whseid','')).lower()!=self.cfg.warehouse.lower()
-                        or str(completed.get('status'))!=self.cfg.completed_task_status):
-                        raise GatewayError('WMS task completion could not be verified.')
+                    # NSPRFTCC02 is the posting operation; never call a
+                    # separate task-completion API or require a guessed status.
+                    if key in self.pull(token):
+                        raise GatewayError('Posted task is still in the pending WMS list.')
+                    if self.cfg.completed_task_status:
+                        completed=self._json('GET',self._warehouse_url()+'/tasks/'+quote(key,safe=''),headers=headers)
+                        if (not isinstance(completed,dict) or str(completed.get('taskdetailkey'))!=key
+                            or str(completed.get('whseid','')).lower()!=self.cfg.warehouse.lower()
+                            or str(completed.get('status'))!=self.cfg.completed_task_status):
+                            raise GatewayError('Configured WMS completion status could not be verified.')
                     self._inventory_quantity(token,t)
                 except GatewayError as exc:
                     if self._attempted.intersection(keys):

@@ -96,7 +96,7 @@ function render(){
  }else if(screen==='exit'){
   body='<p>Discard this count and release '+loc+'?</p>'+action('Yes, release location',"rfEvent('release')",'primary')+'<button id="continueRF" class="wide" onclick="continueCount()">No, continue</button>'
  }else if(screen==='pending'){
-  body='<h1 class="big">'+loc+'</h1><p>Your final count is retained in memory. Do not recount or release until WMS confirms submission.</p>'+(s.reviewRequired?'<p>Review the location tasks in WMS with your administrator. Posting is blocked; do not restart the service until reconciled.</p>':action('Retry submission',"rfEvent('retry')",'primary'))+action('Sign out and reconnect to Infor',"logout()")
+  body='<h1 class="big">'+loc+'</h1><p>Your final count is retained in memory. Do not recount or release until WMS confirms submission.</p>'+(s.reviewRequired?'<p>Review the location tasks in WMS with your administrator. Posting is blocked; do not restart the service until reconciled.</p>':action('Retry submission',"rfEvent('retry')",'primary'))+(!s.directPilot?action('Sign out and reconnect to Infor',"logout()"):'')
  }else if(screen==='done'){
   body='<p>'+(s.routeDone?(s.deferredCount?s.deferredCount+' location(s) deferred; WMS tasks still pending.':'All locations in this route processed.'):'No locations available.')+'</p>'+(s.held?'<p>New tasks are waiting. Return to the menu and pull again.</p>':'')+prev
  }else if(screen==='result'){
@@ -106,7 +106,7 @@ function render(){
  }
  $('shell').innerHTML=logo+'<nav></nav><div class="flex"><b>'+safe(s.username)+'</b>'+(s.warehouse?'<small>'+safe(s.warehouse)+'</small>':'')+(!s.location?'<button onclick="logout()">Sign out</button>':'')+'</div>'
  app.innerHTML=`<div class="rfWrap"><div><section class="panel scanner rfCard"><div class="row"><small class="kicker">SmartCount RF</small>${tag('Operator','violet')}</div><h1>${title}</h1><div role="status" id="msg" class="banner ${alertText?'warn':'good'}"></div>${body}</section></div></div>`
- $('msg').textContent=(s.operatorSelection?(s.directPilot?'OPERATOR LABEL — WMS uses the verified Infor caller. ':'TEST OPERATOR — selected label, not verified Infor identity. '):'')+(s.readOnly?'INBOUND TEST ONLY — no WMS results will be sent. ':s.matchedOnly?'MATCHED-ONLY OUTBOUND — variance locations are not posted. ':'')+(alertText||feed)
+ $('msg').textContent=(s.operatorSelection?(s.directPilot?'OPERATOR LABEL — WMS uses delegated OAuth access. ':'TEST OPERATOR — selected label, not verified Infor identity. '):'')+(s.readOnly?'INBOUND TEST ONLY — no WMS results will be sent. ':s.matchedOnly?'MATCHED-ONLY OUTBOUND — variance locations are not posted. ':'')+(alertText||feed)
  if($('operatorForm'))$('operatorForm').onsubmit=e=>{e.preventDefault();selectOperator($('operator').value)}
  if($('warehouseForm'))$('warehouseForm').onsubmit=e=>{e.preventDefault();selectWarehouse($('warehouse').value)}
  if($('rfForm')){$('rfForm').onsubmit=e=>{e.preventDefault();rfEvent('scan',$('scan').value.trim().toUpperCase())};$('scan').focus({preventScroll:true})}

@@ -36,8 +36,8 @@ def create_app(cfg=None, gateway=None):
     if cfg and cfg.operator_selection and not cfg.read_only and not cfg.direct_pilot:
         logging.getLogger('uvicorn.error').warning('SmartCount operator selection requires read-only mode')
         cfg=None
-    if cfg and cfg.direct_pilot and not cfg.read_only and (not cfg.matched_only or not cfg.identity_url or not cfg.completed_task_status or cfg.completed_task_status in ('0','1')):
-        logging.getLogger('uvicorn.error').warning('SmartCount direct pilot requires matched-only, verified identity and a completed task status')
+    if cfg and cfg.direct_pilot and not cfg.read_only and (not cfg.matched_only or (cfg.operator_selection and not cfg.allow_all_authenticated) or (not cfg.operator_selection and not cfg.identity_url) or cfg.completed_task_status in ('0','1')):
+        logging.getLogger('uvicorn.error').warning('SmartCount direct pilot requires matched-only and approved delegated access')
         cfg=None
     gateway=gateway or (Gateway(cfg) if cfg else None)
     queues={}
@@ -151,14 +151,13 @@ def create_app(cfg=None, gateway=None):
             try: life=min(7200,max(0,int(data.get('expires_in',3600))-15))
             except (ValueError,TypeError): raise GatewayError('Invalid token expiry.')
             if life<1:raise GatewayError('Infor access token already expired.')
-            if cfg.operator_selection and cfg.read_only:
+            if cfg.operator_selection:
                 # Labels are not an asserted Infor identity. Each authenticated
                 # OAuth session receives a unique, private reservation owner.
-                # WMS reads still require the delegated warehouse permission.
+                # WMS reads and direct-pilot writes still require delegated WMS permission.
                 subject,name='test:'+secrets.token_urlsafe(32),''
             else:
                 subject,name=gateway.user(token)
-                if cfg.operator_selection: name=''  # display label only; actual caller rechecked at posting
         except GatewayError as exc:
             return HTMLResponse('<h2>SmartCount access unavailable</h2><p>'+escape(str(exc))+'</p><a href="/auth/start">Try again</a>',status_code=exc.status)
         sid=secrets.token_urlsafe(32)
