@@ -43,7 +43,9 @@ class Gateway:
         subject=body.get('subject')
         name=body.get('username')
         roles=body.get('roles')
-        if body.get('tenant')!=self.cfg.tenant or not isinstance(roles,list) or self.cfg.role not in roles:
+        if body.get('tenant')!=self.cfg.tenant:
+            raise GatewayError('Your Infor user belongs to a different tenant.',403)
+        if not self.cfg.allow_all_authenticated and (not self.cfg.role or not isinstance(roles,list) or self.cfg.role not in roles):
             raise GatewayError('Your Infor user does not have the SmartCount operator role.',403)
         if not isinstance(subject,str) or not re.fullmatch(r'[A-Za-z0-9_.@:-]{1,128}',subject) or not isinstance(name,str) or not re.fullmatch(r'[A-Za-z0-9_.@ -]{1,128}',name):
             raise GatewayError('Infor identity response is missing a valid user identity.')

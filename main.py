@@ -128,6 +128,11 @@ def create_app(cfg=None, gateway=None):
             except (ValueError,TypeError): raise GatewayError('Invalid token expiry.')
             if life<1:raise GatewayError('Infor access token already expired.')
             subject,name=gateway.user(token)
+            if cfg.allow_all_authenticated:
+                # No custom role: require this user's delegated WMS read
+                # access before exposing the shared queue. Do not import or
+                # mutate counts; the operator must still click Pull.
+                gateway.pull(token)
         except GatewayError as exc:
             return HTMLResponse('<h2>SmartCount access unavailable</h2><p>'+escape(str(exc))+'</p><a href="/auth/start">Try again</a>',status_code=exc.status)
         sid=secrets.token_urlsafe(32)

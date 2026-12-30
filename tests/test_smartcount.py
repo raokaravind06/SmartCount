@@ -2,6 +2,9 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 import hashlib
 import unittest
+import os
+from dataclasses import replace
+from unittest.mock import patch
 from urllib.parse import urlparse,parse_qs
 from fastapi.testclient import TestClient
 from config import Config
@@ -25,6 +28,8 @@ class FakeGateway:
         self.submissions=[]
         self.fail=False
         self.denied=False
+        self.pull_denied=False
+        self.pull_calls=0
         self.accepted=set()
     def token(self,code,verifier):
         assert verifier
@@ -33,7 +38,10 @@ class FakeGateway:
         if self.denied:raise GatewayError('Role required',403)
         suffix=token.removeprefix('delegated-')
         return suffix,suffix
-    def pull(self,token):return normalize(self.source,CFG.warehouse)
+    def pull(self,token):
+        self.pull_calls+=1
+        if self.pull_denied: raise GatewayError('WMS access denied',403)
+        return normalize(self.source,CFG.warehouse)
     def submit(self,token,body):
         self.submissions.append((token,body))
         if self.fail:raise GatewayError('Timeout awaiting WMS')
@@ -236,7 +244,56 @@ class AuthTests(unittest.TestCase):
         self.assertNotIn('test-secret',r.text)
         self.assertNotIn('delegated-infor-user',r.text)
 
+    def test_roleless_login_requires_wms_read_access(self):
+        self.app=create_app(replace(CFG,role='',allow_all_authenticated=True),self.g)
+        self.c=TestClient(self.app,base_url=CFG.public_origin,follow_redirects=False)
+        self.g.pull_denied=True
+        st=self.state_code()
+        r=self.c.get('/auth/callback',params={'code':'u','state':st})
+        self.assertEqual(r.status_code,403)
+        self.assertEqual(self.c.get('/state').status_code,401)
+        self.g.pull_denied=False
+        self.login()
+        self.assertEqual(self.g.pull_calls,2)
+        self.assertFalse(self.c.get('/state').json()['pulled'])
+        self.assertEqual(self.g.submissions,[])
+        self.assertEqual(self.c.post('/pull',headers=self.headers).status_code,200)
+        self.assertTrue(self.c.get('/state').json()['pulled'])
+        self.assertEqual(self.g.pull_calls,3)
+
+class ConfigTests(unittest.TestCase):
+    def test_roleless_mode_explicit_and_default_fail_closed(self):
+        env={'SMARTCOUNT_ORIGIN':'https://smartcount.test','INFOR_AUTHORIZE_URL':'https://infor.test/auth',
+             'INFOR_TOKEN_URL':'https://infor.test/token','INFOR_CLIENT_ID':'client','INFOR_CLIENT_SECRET':'secret',
+             'INFOR_IDENTITY_URL':'https://infor.test/user','INFOR_TENANT':'DEM','WMS_WAREHOUSE':'wmwhse5',
+             'WMS_BASE_URL':'https://infor.test/wms','WMS_RESULT_URL':'https://infor.test/result'}
+        with patch.dict(os.environ,env,clear=True):
+            with self.assertRaisesRegex(ValueError,'INFOR_OPERATOR_ROLE'): Config.from_env()
+            os.environ['INFOR_ALLOW_ALL_AUTHENTICATED']='true'
+            self.assertTrue(Config.from_env().allow_all_authenticated)
+            self.assertEqual(Config.from_env().role,'')
+            os.environ['INFOR_ALLOW_ALL_AUTHENTICATED']='invalid'
+            with self.assertRaises(ValueError): Config.from_env()
+            os.environ['INFOR_ALLOW_ALL_AUTHENTICATED']='false'
+            os.environ['INFOR_OPERATOR_ROLE']='Existing-WMS-Role'
+            self.assertFalse(Config.from_env().allow_all_authenticated)
+            self.assertEqual(Config.from_env().role,'Existing-WMS-Role')
+
 class GatewayTests(unittest.TestCase):
+    def test_roleless_identity_same_tenant_only(self):
+        profile={'subject':'u1','username':'operator','tenant':'DEM'}
+        def gateway(cfg):
+            return Gateway(cfg,httpx.Client(transport=httpx.MockTransport(lambda req:httpx.Response(200,json=profile))))
+        with self.assertRaises(GatewayError): gateway(CFG).user('token')
+        cfg=replace(CFG,role='',allow_all_authenticated=True)
+        self.assertEqual(gateway(cfg).user('token'),('u1','operator'))
+        profile['tenant']='OTHER'
+        with self.assertRaises(GatewayError) as err: gateway(cfg).user('token')
+        self.assertEqual(err.exception.status,403)
+        profile['tenant']='DEM'
+        profile['subject']=''
+        with self.assertRaises(GatewayError): gateway(cfg).user('token')
+
     def test_wms_api_filter_and_delegated_token(self):
         def handler(req):
             import json

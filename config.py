@@ -26,6 +26,7 @@ class Config:
     pkce: bool = True
     revoke_url: str = ''
     portal_origin: str = ''
+    allow_all_authenticated: bool = False
 
     @property
     def redirect_uri(self):
@@ -43,9 +44,14 @@ class Config:
         if not re.fullmatch('[A-Za-z0-9_-]{1,48}',wh): raise ValueError('Invalid WMS_WAREHOUSE')
         revoke=os.getenv('INFOR_REVOKE_URL','').strip()
         portal=os.getenv('INFOR_PORTAL_ORIGIN','').strip()
+        allow_all_raw=os.getenv('INFOR_ALLOW_ALL_AUTHENTICATED','false').strip().lower()
+        if allow_all_raw not in ('true','false'):
+            raise ValueError('Invalid INFOR_ALLOW_ALL_AUTHENTICATED; use true or false')
+        allow_all=allow_all_raw=='true'
+        role='' if allow_all else get('INFOR_OPERATOR_ROLE')
         return cls(url('SMARTCOUNT_ORIGIN',True),url('INFOR_AUTHORIZE_URL'),url('INFOR_TOKEN_URL'),
                    get('INFOR_CLIENT_ID'),get('INFOR_CLIENT_SECRET'),url('INFOR_IDENTITY_URL'),
-                   get('INFOR_TENANT'),get('INFOR_OPERATOR_ROLE'),wh,url('WMS_BASE_URL').rstrip('/'),
+                   get('INFOR_TENANT'),role,wh,url('WMS_BASE_URL').rstrip('/'),
                    url('WMS_RESULT_URL'),os.getenv('INFOR_SCOPE','').strip(),os.getenv('INFOR_PKCE','true').lower()=='true',
                    https_url(revoke,'INFOR_REVOKE_URL') if revoke else '',
-                   https_url(portal,'INFOR_PORTAL_ORIGIN',True) if portal else '')
+                   https_url(portal,'INFOR_PORTAL_ORIGIN',True) if portal else '',allow_all)

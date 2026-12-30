@@ -16,14 +16,15 @@ Configure Azure app settings using the approved tenant .ionapi metadata:
 - `INFOR_TOKEN_URL`: pu + ot
 - `INFOR_REVOKE_URL`: pu + or, optional; validate token revocation contract
 - `INFOR_TENANT`: ti
-- `INFOR_OPERATOR_ROLE`: exact authorized security role
+- `INFOR_OPERATOR_ROLE`: exact authorized security role (required by default)
+- `INFOR_ALLOW_ALL_AUTHENTICATED`: set `true` only for an approved same-tenant, same-warehouse pilot with no separate SmartCount role; the app ignores the operator role, verifies tenant and caller identity, and makes a delegated, read-only WMS task-list permission check before session creation. The Pull button is unchanged. All authorized users must have access to the same complete warehouse task set; do not use this shared queue for different row-level access scopes.
 - `SMARTCOUNT_ORIGIN`: public HTTPS app origin, no path
 - `INFOR_SCOPE`: tenant-approved OAuth scope when required
 - `INFOR_PKCE`: true by default; verify S256 support for the tenant's confidential Web app. Only if unsupported and approved, set false for the registered confidential code flow.
 
 The app redirects to Infor's authorization server, exchanges an authorization code on the server, verifies browser-bound single-use state and PKCE (when enabled), and uses the delegated token. An existing Infor IdP session may avoid a second credential prompt, subject to consent, MFA and browser/tenant policy. When the access token expires, reconnect with Infor. There is no SmartCount username/password. App sign-out removes its session and attempts token revocation if configured; it is not a tenant-wide single logout.
 
-**Identity endpoint (must be configured and approved).** Set `INFOR_IDENTITY_URL` to an approved HTTPS ION endpoint that returns the authenticated caller identity using the token validated by ION, including trusted tenant and role claims. It must never accept a caller-supplied username or return arbitrary user identities. Required normalized response:
+**Identity endpoint (must be configured and approved).** Set `INFOR_IDENTITY_URL` to an approved HTTPS ION endpoint that returns the authenticated caller identity using the token validated by ION, including trusted tenant and, when role-based mode is enabled, role claims. It must never accept a caller-supplied username or return arbitrary user identities. Required normalized response:
 ```json
 {
   "subject": "stable-infor-identity-guid",
@@ -32,7 +33,7 @@ The app redirects to Infor's authorization server, exchanges an authorization co
   "roles": ["SmartCount-Operator"]
 }
 ```
-An API mapping/adapter may be needed if your Infor service returns a different profile schema. This sample contract is NOT a claim that the tenant already exposes this endpoint. Confirm the actual profile/role endpoint and map to this contract. The app rejects missing/wrong tenant, roles and malformed identities.
+An API mapping/adapter may be needed if your Infor service returns a different profile schema. This sample contract is NOT a claim that the tenant already exposes this endpoint. Confirm the actual profile/role endpoint and map to this contract. The app rejects a missing/wrong tenant and malformed identities in both modes. In role-based mode it also requires the configured role. In all-authenticated mode role claims are optional, but WMS must authorize the delegated read and every write.
 
 Official references:
 - https://docs.infor.com/inforos/2026.x/en-us/useradminlib_cloud/apigatewayag_cloud/lpa1489500371574.html

@@ -6,7 +6,7 @@ Operator-only cycle count execution app. Based on SmartCount-MultiOperator-Fix. 
 ## Application flow
 Infor OS application tray → authorization-code flow with existing Infor identity → Pull Cycle Count Tasks → Forward/Reverse → scan location → scan LPNs → original four-attempt count rules → WMS acknowledgement → summary → next location.
 
-The browser never receives delegated ION tokens or client secrets. The server uses the operator's delegated access token for both pull and submission. Roles are checked from the approved authenticated identity endpoint, not a URL parameter.
+The browser never receives delegated ION tokens or client secrets. The server uses the operator's delegated access token for both pull and submission. Identity and tenant are checked from the approved authenticated identity endpoint, not a URL parameter. By default, the configured role is required; with explicit INFOR_ALLOW_ALL_AUTHENTICATED=true, the custom role is not required and the delegated WMS task-list API must succeed at sign-in (read-only, discarded; the Pull button still starts the queue). All operators must be authorized for the same full warehouse task set, and WMS must enforce permissions on every transaction.
 
 ## Local regression checks (Windows)
 Open CMD in this folder:
