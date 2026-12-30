@@ -85,6 +85,10 @@ def normalize(rows, warehouse):
             raise GatewayError('WMS returned tasks for another warehouse.')
         if str(r.get('deleted','0')) not in ('0','False','false','None'):
             raise GatewayError('WMS returned a deleted task.')
+        # LPN-only cycle counting: ignore location-only rows returned by WMS.
+        from_lpn=r.get('fromid')
+        if from_lpn is None or (isinstance(from_lpn,str) and not from_lpn.strip()):
+            continue
         t={}
         for key in ('taskdetailkey','storerkey','sku','lot','fromloc','fromid','uom','packkey','editdate'):
             v=r.get(key)

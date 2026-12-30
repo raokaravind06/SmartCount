@@ -167,14 +167,24 @@ class QueueTests(unittest.TestCase):
         with self.assertRaises(Exception):self.evt('release',x)
     def test_unavailable_legacy_admin_actions(self):
         with self.assertRaises(Exception):self.evt('force_release')
-    def test_empty_location(self):
-        g=FakeGateway(rows(('AR001','')))
+    def test_blank_lpn_locations_excluded_from_queue(self):
+        source=rows(('AR001',''),('AR002','   '),('AR003',None),('AR004','L4'),('AR005',''))
+        source[-1].pop('fromid')
+        g=FakeGateway(source)
         q=Queue(g,CFG.warehouse)
         q.pull(self.u)
+        self.assertEqual(q.inventory,{'AR004':['L4']})
+        self.assertEqual(set(q.tasks),{'T4'})
         a=q.event(Event(action='next'),self.u)
-        b=q.event(Event(action='scan',location=a['location'],revision=a['revision'],value='AR001'),self.u)
-        c=q.event(Event(action='finish',location=b['location'],revision=b['revision']),self.u)
-        self.assertEqual(c['completion']['caseCount'],0)
+        self.assertEqual(a['location'],'AR004')
+
+    def test_all_blank_lpn_tasks_no_work(self):
+        q=Queue(FakeGateway(rows(('AR001',' '),('AR002',None))),CFG.warehouse)
+        a=q.pull(self.u)
+        self.assertTrue(a['routeDone'])
+        self.assertEqual(q.inventory,{})
+        self.assertEqual(q.tasks,{})
+
 
 class AuthTests(unittest.TestCase):
     def setUp(self):
@@ -233,9 +243,11 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(req.headers['Authorization'],'Bearer abc')
             self.assertTrue(req.url.path.endswith('/wmwhse5/tasks/list'))
             self.assertEqual(json.loads(req.content),{'tasktype':'CC','status':'0'})
-            return httpx.Response(200,json=rows(('AR001','L1')))
+            return httpx.Response(200,json=rows(('AR001','L1'),('AR001',' '),('AR002',None)))
         g=Gateway(CFG,httpx.Client(transport=httpx.MockTransport(handler)))
-        self.assertEqual(g.pull('abc')['T1']['fromid'],'L1')
+        pulled=g.pull('abc')
+        self.assertEqual(set(pulled),{'T1'})
+        self.assertEqual(pulled['T1']['fromid'],'L1')
     def test_ack_required(self):
         g=Gateway(CFG,httpx.Client(transport=httpx.MockTransport(lambda req:httpx.Response(200,json={'accepted':True,'event_id':'wrong'}))))
         with self.assertRaises(GatewayError):g.submit('abc',{'event_id':'expected'})

@@ -39,5 +39,6 @@ The included GitHub Actions workflow runs regression tests. Azure Deployment Cen
 - A result is complete only when the approved WMS receiver confirms the matching event ID and accepted=true. The receiver must ensure a commit has actually succeeded and support idempotency (stable event ID).
 - New tasks for active/already completed locations are held until the current route is finished; then pull again to fetch the current WMS snapshot. Duplicate task keys are skipped; incompatible changes fail closed.
 - For single-warehouse use. All assigned operators must be authorized for the same warehouse. WMS validates permissions and current task state on every result.
+- Only pending CC tasks with a non-blank From LPN (`fromid`) are imported; blank-only locations are not queued.
 - Count results are LPN presence only, not operator-entered item quantity. Inventory units must not be guessed.
 - No application data is persisted on disk. Azure/Infor platform diagnostics or transaction records can still exist; do not enable request/response body capture.

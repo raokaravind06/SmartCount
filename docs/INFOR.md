@@ -47,7 +47,7 @@ Request:
 ```json
 {"tasktype":"CC","status":"0"}
 ```
-The app validates task key, pending status, CC type, warehouse, location and LPN. The API must return the complete eligible list (not a silently truncated page); current tested cap is 5,000 task rows. Test pagination/limits with the tenant. The app does not make any WMS status change at pull.
+The app validates task key, pending status, CC type, warehouse, location and LPN. Rows with missing, null, empty or whitespace-only `fromid` (From LPN) are excluded on the server after the WMS response; location-only counts are not imported. The API must return the complete eligible list (not a silently truncated page); current tested cap is 5,000 task rows. Test pagination/limits with the tenant. The app does not make any WMS status change at pull.
 
 ## 4. WMS final submission — required mapping
 `WMS_RESULT_URL` must be an approved **location-level HTTPS receiver** via ION API Gateway/custom WMS endpoint. It must execute the actual WMS transaction under delegated operator authorization. The existing source only sent a location.completed event to a Postman mock, and the known NSPRFTCC01/02 quantity-oriented procedures are not enough evidence to safely implement missing/extra/unknown LPN movements. The app therefore does **not** guess those actions or call procedures with fabricated quantities.
@@ -86,4 +86,4 @@ Only after the complete WMS transaction has committed, return:
 An HTTP 200 alone is not accepted. If the outcome is unclear, retry using the same event ID and reconcile before counting again. Never point this at a generic REST API merely to make the app report success.
 
 ## 5. Pilot acceptance
-Use DEM/test WMS only at first. Test with the real delegated operator, including permissions, expired session, 3 simultaneous claims, exact match, consecutive recounts, fourth-pass final, missing to LOSTCASE, recovered LPN, extra known, extra unknown, empty location, duplicate task pull, delayed acknowledgement, response lost after commit, and restart/recovery. Verify WMS task status/inventory/history after each. Avoid native RF on the same tasks during the pilot.
+Use DEM/test WMS only at first. Test with the real delegated operator, including permissions, expired session, 3 simultaneous claims, exact match, consecutive recounts, fourth-pass final, missing to LOSTCASE, recovered LPN, extra known, extra unknown, all-blank LPN response, mixed valid/blank LPN response, duplicate task pull, delayed acknowledgement, response lost after commit, and restart/recovery. Verify WMS task status/inventory/history after each. Avoid native RF on the same tasks during the pilot.
