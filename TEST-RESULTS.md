@@ -1,5 +1,5 @@
 # Verification
-- 38 offline Python regression tests passed (mock Infor/ION/WMS; no live WMS calls).
+- 40 offline Python regression tests passed (mock Infor/ION/WMS; no live WMS calls).
 - Original apply() comparison: only Admin-related message/exception helper and local-completion wording changed; counting and recount algorithms unchanged.
 - JavaScript syntax check passed with node --check.
 - No SQLite imports or database creation in runtime source.
@@ -15,3 +15,5 @@
 - Matched-only outbound: mocked acknowledgement with delegated token and idempotency header, exact final match after recount, missing/known extra/unknown/fourth-pass variance deferral, no speculative LOSTCASE moves, fresh pull of deferred work, outbound gateway independently rejects variance payloads.
 
 - Fixed operator test mode: five labels tested sequentially, all concurrent and arbitrary selections rejected, selection before any warehouse read, unique locations reserved, sign-out makes the next test operator available, identity API not required, outbound mode rejected.
+
+- Warehouse API mapping: optional database-name prefix validated; full API paths tested with mock responses for two warehouse codes, short whseid preserved, blank LPN exclusion retained; legacy short-code path remains supported. Live tenant retest pending.

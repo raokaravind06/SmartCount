@@ -466,6 +466,22 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'WMS_RESULT_URL'): Config.from_env()
 
 
+    def test_warehouse_api_prefix_config(self):
+        env={'SMARTCOUNT_ORIGIN':'https://smartcount.test','INFOR_AUTHORIZE_URL':'https://infor.test/auth',
+             'INFOR_TOKEN_URL':'https://infor.test/token','INFOR_CLIENT_ID':'client','INFOR_CLIENT_SECRET':'secret',
+             'INFOR_TENANT':'DEM','WMS_WAREHOUSES':'wmwhse1,wmwhse5','WMS_BASE_URL':'https://infor.test/wms',
+             'SMARTCOUNT_OPERATOR_SELECTION':'true','SMARTCOUNT_READ_ONLY':'true'}
+        with patch.dict(os.environ,env,clear=True):
+            self.assertEqual(Config.from_env().warehouse_api_prefix,'')
+            os.environ['WMS_WAREHOUSE_API_PREFIX']='TENANT_SCE_PRD_0_'
+            cfg=Config.from_env()
+            self.assertEqual(cfg.warehouse_api_prefix,'TENANT_SCE_PRD_0_')
+            self.assertEqual(cfg.allowed_warehouses,('wmwhse1','wmwhse5'))
+            for invalid in ('foo/bar_','foo?bar_','prefix','x'*128+'_'):
+                os.environ['WMS_WAREHOUSE_API_PREFIX']=invalid
+                with self.assertRaisesRegex(ValueError,'WMS_WAREHOUSE_API_PREFIX'):
+                    Config.from_env()
+
     def test_operator_selection_skips_identity_url_only_for_inbound(self):
         env={'SMARTCOUNT_ORIGIN':'https://smartcount.test','INFOR_AUTHORIZE_URL':'https://infor.test/auth',
              'INFOR_TOKEN_URL':'https://infor.test/token','INFOR_CLIENT_ID':'client','INFOR_CLIENT_SECRET':'secret',
@@ -510,6 +526,31 @@ class GatewayTests(unittest.TestCase):
         pulled=g.pull('abc')
         self.assertEqual(set(pulled),{'T1'})
         self.assertEqual(pulled['T1']['fromid'],'L1')
+    def test_full_database_path_keeps_short_warehouse_identity(self):
+        import json
+        prefix='EXAMPLE_DEM_WMS_SCE_PRD_0_'
+        base='https://infor.test/EXAMPLE_DEM/WM/wmwebservice_rest'
+        paths=[]
+        def handler(req):
+            self.assertEqual(req.method,'POST')
+            self.assertEqual(req.headers['Authorization'],'Bearer abc')
+            self.assertEqual(json.loads(req.content),{'tasktype':'CC','status':'0'})
+            paths.append(req.url.path)
+            warehouse=req.url.path.split('/')[-3].removeprefix(prefix)
+            source=rows(('AR001','L1'),('AR001',' '),('AR002',None))
+            for row in source: row['whseid']=warehouse
+            return httpx.Response(200,json=source)
+        g=Gateway(replace(CFG,wms_base=base,warehouse_api_prefix=prefix,
+                          warehouses=('wmwhse5','wmwhse2'),read_only=True),
+                  httpx.Client(transport=httpx.MockTransport(handler)))
+        for warehouse in ('wmwhse5','wmwhse2'):
+            data=g.for_warehouse(warehouse).pull('abc')
+            self.assertEqual(set(data),{'T1'})
+            self.assertEqual(data['T1']['original']['whseid'],warehouse)
+            self.assertEqual(data['T1']['fromid'],'L1')
+        self.assertEqual(paths,[f'/EXAMPLE_DEM/WM/wmwebservice_rest/{prefix}{w}/tasks/list'
+                                for w in ('wmwhse5','wmwhse2')])
+
     def test_read_only_gateway_blocks_submission_without_network(self):
         def forbidden(req):
             self.fail('Network request must never occur in read-only submission')

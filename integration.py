@@ -84,7 +84,10 @@ class Gateway:
 
     def pull(self, token):
         # SCE-WM-REST-API.json: POST /{warehouse}/tasks/list -> TaskDetailDTO[]
-        url=f'{self.cfg.wms_base}/{quote(self.cfg.warehouse,safe="")}/tasks/list'
+        # Some tenants require the full database name in the API path,
+        # but return the short warehouse code in TaskDetailDTO.whseid.
+        api_warehouse=self.cfg.warehouse_api_prefix+self.cfg.warehouse
+        url=f'{self.cfg.wms_base}/{quote(api_warehouse,safe="")}/tasks/list'
         rows=self._json('POST',url,json={'tasktype':'CC','status':'0'},headers={'Authorization':'Bearer '+token})
         return normalize(rows,self.cfg.warehouse)
 

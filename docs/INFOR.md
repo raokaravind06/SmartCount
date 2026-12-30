@@ -44,7 +44,7 @@ For an explicit inbound-only test with five fixed labels, configure `SMARTCOUNT_
 
 ## 3. WMS task pull
 The supplied SCE-WM-REST-API.json specifies `POST /{warehouse}/tasks/list`, returning TaskDetailDTO[]. Set `WMS_BASE_URL` to the approved gateway suite prefix, before the warehouse path. Typically the suffix is `/WM/wmwebservice_rest`. The previously used tenant URL and credentials are not included in this repository.
-`WMS_WAREHOUSES=wmwhse5` is an example allowlist. Use a comma-separated list of approved actual codes. The user selects a warehouse after authentication. `WMS_WAREHOUSE` is a legacy single-code fallback. Task queues and reservations remain separate per warehouse.
+`WMS_WAREHOUSES=wmwhse5` is an example allowlist. Use a comma-separated list of approved actual codes. The user selects a warehouse after authentication. `WMS_WAREHOUSE` is a legacy single-code fallback. Task queues and reservations remain separate per warehouse. If the tenant requires a full database name such as `TENANT_SCE_PRD_0_wmwhse5` in the task-list URL, set `WMS_WAREHOUSE_API_PREFIX=TENANT_SCE_PRD_0_` (including the trailing underscore). Keep the allowlist and response `whseid` as short warehouse codes. Leave the prefix unset for endpoints that accept short codes. Verify the prefix against the tenant warehouse master and a successful API request.
 
 Request:
 ```json

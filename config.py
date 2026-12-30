@@ -31,6 +31,7 @@ class Config:
     warehouses: tuple[str,...] = ()
     matched_only: bool = True
     operator_selection: bool = False
+    warehouse_api_prefix: str = ''
 
     @property
     def allowed_warehouses(self):
@@ -54,6 +55,9 @@ class Config:
                 or len({v.lower() for v in warehouses})!=len(warehouses)):
             raise ValueError('Invalid or duplicate warehouse codes')
         wh=warehouses[0]
+        warehouse_api_prefix=os.getenv('WMS_WAREHOUSE_API_PREFIX','').strip()
+        if warehouse_api_prefix and not re.fullmatch(r'[A-Za-z0-9_-]{0,127}_',warehouse_api_prefix):
+            raise ValueError('Invalid WMS_WAREHOUSE_API_PREFIX; use a database-name prefix ending in underscore')
         read_only_raw=os.getenv('SMARTCOUNT_READ_ONLY','true').strip().lower()
         if read_only_raw not in ('true','false'):
             raise ValueError('Invalid SMARTCOUNT_READ_ONLY; use true or false')
@@ -81,4 +85,4 @@ class Config:
                    get('INFOR_TENANT'),role,wh,url('WMS_BASE_URL').rstrip('/'),
                    submit_url,os.getenv('INFOR_SCOPE','').strip(),os.getenv('INFOR_PKCE','true').lower()=='true',
                    https_url(revoke,'INFOR_REVOKE_URL') if revoke else '',
-                   https_url(portal,'INFOR_PORTAL_ORIGIN',True) if portal else '',allow_all,read_only,warehouses,matched_only,operator_selection)
+                   https_url(portal,'INFOR_PORTAL_ORIGIN',True) if portal else '',allow_all,read_only,warehouses,matched_only,operator_selection,warehouse_api_prefix)
