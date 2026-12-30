@@ -4,7 +4,7 @@ Operator-only cycle count execution app. Based on SmartCount-MultiOperator-Fix. 
 **Status: integration-ready development build; NOT live-certified.** Automated tests use simulated Infor and WMS responses. Two tenant-specific integration contracts (identity and final LPN result receiver) must be configured and validated before deployment to production. See [Infor setup](docs/INFOR.md).
 
 ## Application flow
-Infor OS application tray → authorization-code flow with existing Infor identity → Select Warehouse → Pull Cycle Count Tasks → Forward/Reverse → scan location → scan LPNs → original four-attempt count rules → WMS acknowledgement → summary → next location.
+Infor OS application tray → authorization-code flow with existing Infor identity → Select Operator 1–5 (optional inbound-only test mode) → Select Warehouse → Pull Cycle Count Tasks → Forward/Reverse → scan location → scan LPNs → original four-attempt count rules → WMS acknowledgement → summary → next location.
 
 The browser never receives delegated ION tokens or client secrets. The server uses the operator's delegated access token for both pull and submission. Identity and tenant are checked from the approved authenticated identity endpoint, not a URL parameter. By default, the configured role is required; with explicit INFOR_ALLOW_ALL_AUTHENTICATED=true, the custom role is not required and the delegated WMS task-list API must succeed when selecting a warehouse (read-only, discarded; the Pull button still starts the queue). Within each warehouse, all operators must be authorized for the same full warehouse task set, and WMS must enforce permissions on every transaction.
 
@@ -31,6 +31,9 @@ git push -u origin main
 Use normal GitHub authentication (GitHub Desktop or Git Credential Manager). No access tokens or .ionapi credentials should be committed. Developer tools may need `git config user.name` and `git config user.email` first.
 
 The included GitHub Actions workflow runs regression tests. Azure Deployment Center can set up its own deployment workflow after you choose your resource and repository; no cloud resources or GitHub secrets are provisioned by this ZIP. See [Azure setup](docs/AZURE.md).
+
+## Fixed test operator mode
+Set SMARTCOUNT_OPERATOR_SELECTION=true and SMARTCOUNT_READ_ONLY=true. OAuth remains required. Select Operator 1 through Operator 5, then a warehouse. No separate identity URL/user directory is needed in this mode. Only one selected test operator is allowed at a time; the active operator must sign out before another test operator can start. Labels are not verified Infor usernames. Reservations use a unique server-generated session identifier. Explicit sign-out releases test reservations; an expired/replaced session cannot resume a reservation and its abandoned lease expires normally. The app rejects any outbound configuration in this mode. Switch operator selection off and configure verified identity and the approved result endpoint before matched-only live posting.
 
 ## Operational rules
 - Azure: exactly **one instance and one worker**, no autoscaling or overlapping deployment slots while counting. Configure an exclusive SmartCount warehouse pilot; local reservations do not lock tasks for WMS native RF or another app.

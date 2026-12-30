@@ -385,6 +385,52 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(evt('next').json()['location'],'AR001')
 
 
+    def test_five_test_operators_require_oauth_and_one_active_at_a_time(self):
+        cfg=replace(CFG,operator_selection=True,read_only=True,identity_url='',role='',submit_url='')
+        self.g.denied=True  # verified-identity API is not invoked in this mode
+        self.g.source=rows(('AR001','L1'),('AR002','L2'),('AR003','L3'),('AR004','L4'),('AR005','L5'))
+        app=create_app(cfg,self.g)
+        clients=[TestClient(app,base_url=CFG.public_origin,follow_redirects=False) for _ in range(6)]
+        for i,c in enumerate(clients,1):
+            self.assertEqual(c.get('/state').status_code,401)
+            r=c.get('/auth/start')
+            auth_state=parse_qs(urlparse(r.headers['location']).query)['state'][0]
+            self.assertEqual(c.get('/auth/callback',params={'code':str(i),'state':auth_state}).status_code,303)
+        c=clients[0]
+        st=c.get('/state').json()
+        self.assertTrue(st['operatorSelection'])
+        self.assertFalse(st['operatorSelected'])
+        self.assertEqual(st['operators'],[f'Operator {i}' for i in range(1,6)])
+        self.assertEqual(c.post('/warehouse',headers=self.headers,json={'warehouse':'wmwhse5'}).status_code,409)
+        self.assertEqual(self.g.pull_calls,0)
+        self.assertEqual(c.post('/operator',headers=self.headers,json={'operator':'Administrator'}).status_code,400)
+        for i,c in enumerate(clients[:5],1):
+            r=c.post('/operator',headers=self.headers,json={'operator':f'Operator {i}'})
+            self.assertEqual(r.status_code,200,r.text)
+            self.assertEqual(r.json()['username'],f'Operator {i}')
+            self.assertTrue(r.json()['operatorSelected'])
+            # Even a different valid label cannot start concurrently.
+            blocked=clients[5].post('/operator',headers=self.headers,json={'operator':f'Operator {i%5+1}'})
+            self.assertEqual(blocked.status_code,409)
+            self.assertIn('sign out',blocked.json()['detail'])
+            self.assertEqual(c.post('/warehouse',headers=self.headers,json={'warehouse':'wmwhse5'}).status_code,200)
+            if i==1:
+                self.assertEqual(c.post('/pull',headers=self.headers,json={'warehouse':'wmwhse5'}).status_code,200)
+            a=c.post('/event',headers=self.headers,json={'action':'next','warehouse':'wmwhse5'}).json()
+            self.assertEqual(a['location'],f'AR00{i}')
+            for action,value in [('scan',f'AR00{i}'),('scan',f'L{i}'),('finish','')]:
+                a=c.post('/event',headers=self.headers,json={'action':action,'value':value,
+                    'warehouse':'wmwhse5','location':a['location'],'revision':a['revision']}).json()
+            self.assertTrue(a['completion']['posted'] is False)
+            self.assertEqual(c.post('/logout',headers=self.headers).status_code,200)
+        self.assertEqual(clients[5].post('/operator',headers=self.headers,json={'operator':'Operator 1'}).status_code,200)
+        self.assertEqual(self.g.submissions,[])
+
+    def test_test_operator_mode_cannot_start_outbound(self):
+        app=create_app(replace(CFG,operator_selection=True,read_only=False),self.g)
+        c=TestClient(app,base_url=CFG.public_origin)
+        self.assertEqual(c.get('/health').status_code,503)
+
 class ConfigTests(unittest.TestCase):
     def test_roleless_mode_explicit_and_default_fail_closed(self):
         env={'SMARTCOUNT_ORIGIN':'https://smartcount.test','INFOR_AUTHORIZE_URL':'https://infor.test/auth',
@@ -419,6 +465,24 @@ class ConfigTests(unittest.TestCase):
             os.environ['SMARTCOUNT_READ_ONLY']='false'
             with self.assertRaisesRegex(ValueError,'WMS_RESULT_URL'): Config.from_env()
 
+
+    def test_operator_selection_skips_identity_url_only_for_inbound(self):
+        env={'SMARTCOUNT_ORIGIN':'https://smartcount.test','INFOR_AUTHORIZE_URL':'https://infor.test/auth',
+             'INFOR_TOKEN_URL':'https://infor.test/token','INFOR_CLIENT_ID':'client','INFOR_CLIENT_SECRET':'secret',
+             'INFOR_TENANT':'DEM','WMS_WAREHOUSE':'wmwhse5','WMS_BASE_URL':'https://infor.test/wms',
+             'SMARTCOUNT_OPERATOR_SELECTION':'true','SMARTCOUNT_READ_ONLY':'true'}
+        with patch.dict(os.environ,env,clear=True):
+            cfg=Config.from_env()
+            self.assertTrue(cfg.operator_selection)
+            self.assertEqual(cfg.identity_url,'')
+            self.assertEqual(cfg.role,'')
+            self.assertTrue(cfg.read_only)
+            os.environ['SMARTCOUNT_READ_ONLY']='false'
+            with self.assertRaisesRegex(ValueError,'requires SMARTCOUNT_READ_ONLY'):Config.from_env()
+            os.environ['SMARTCOUNT_READ_ONLY']='true'
+            os.environ['SMARTCOUNT_OPERATOR_SELECTION']='false'
+            os.environ['INFOR_ALLOW_ALL_AUTHENTICATED']='true'
+            with self.assertRaisesRegex(ValueError,'INFOR_IDENTITY_URL'):Config.from_env()
 
 class GatewayTests(unittest.TestCase):
     def test_roleless_identity_same_tenant_only(self):

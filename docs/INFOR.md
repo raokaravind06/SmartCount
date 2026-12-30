@@ -24,7 +24,7 @@ Configure Azure app settings using the approved tenant .ionapi metadata:
 
 The app redirects to Infor's authorization server, exchanges an authorization code on the server, verifies browser-bound single-use state and PKCE (when enabled), and uses the delegated token. An existing Infor IdP session may avoid a second credential prompt, subject to consent, MFA and browser/tenant policy. When the access token expires, reconnect with Infor. There is no SmartCount username/password. App sign-out removes its session and attempts token revocation if configured; it is not a tenant-wide single logout.
 
-**Identity endpoint (must be configured and approved).** Set `INFOR_IDENTITY_URL` to an approved HTTPS ION endpoint that returns the authenticated caller identity using the token validated by ION, including trusted tenant and, when role-based mode is enabled, role claims. It must never accept a caller-supplied username or return arbitrary user identities. Required normalized response:
+**Identity endpoint (required in verified-identity mode).** Set `INFOR_IDENTITY_URL` to an approved HTTPS ION endpoint that returns the authenticated caller identity using the token validated by ION, including trusted tenant and, when role-based mode is enabled, role claims. It must never accept a caller-supplied username or return arbitrary user identities. Required normalized response:
 ```json
 {
   "subject": "stable-infor-identity-guid",
@@ -39,6 +39,8 @@ Official references:
 - https://docs.infor.com/inforos/2026.x/en-us/useradminlib_cloud/apigatewayag_cloud/lpa1489500371574.html
 - https://docs.infor.com/inforos/2026.10/en-us/useradminlib_cloud/apigatewayag_cloud/yxr1513709459469.html
 - https://docs.infor.com/inforos/2026.x/en-us/useradminlib_cloud/apigatewayag_cloud/yoo1513709963792.html
+
+For an explicit inbound-only test with five fixed labels, configure `SMARTCOUNT_OPERATOR_SELECTION=true` and `SMARTCOUNT_READ_ONLY=true`. The identity endpoint is not called and can be left unset. The operator then selects Operator 1–5, then warehouse, using the OAuth session’s delegated token to check warehouse access. Only one active test operator is allowed; sign out before starting another. Labels are test display labels, not authenticated users; reservations belong to unique sessions and cannot resume after sign-out. The mode cannot send WMS results.
 
 ## 3. WMS task pull
 The supplied SCE-WM-REST-API.json specifies `POST /{warehouse}/tasks/list`, returning TaskDetailDTO[]. Set `WMS_BASE_URL` to the approved gateway suite prefix, before the warehouse path. Typically the suffix is `/WM/wmwebservice_rest`. The previously used tenant URL and credentials are not included in this repository.

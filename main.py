@@ -15,6 +15,10 @@ from queue_state import Queue
 ROOT=Path(__file__).resolve().parent
 SESSION='__Host-smartcount'
 PREAUTH='__Host-smartcount-auth'
+OPERATOR_LABELS=tuple(f'Operator {n}' for n in range(1,6))
+
+class OperatorSelection(BaseModel):
+    operator: str = Field(min_length=1,max_length=32)
 
 class WarehouseSelection(BaseModel):
     warehouse: str = Field(min_length=1,max_length=48)
@@ -29,6 +33,9 @@ def create_app(cfg=None, gateway=None):
             logging.getLogger('uvicorn.error').warning('SmartCount configuration required: %s',
                 msg if re.fullmatch(r'Missing setting [A-Z0-9_]+',msg) else 'invalid setting value (check environment)')
             cfg=None
+    if cfg and cfg.operator_selection and not cfg.read_only:
+        logging.getLogger('uvicorn.error').warning('SmartCount operator selection requires read-only mode')
+        cfg=None
     gateway=gateway or (Gateway(cfg) if cfg else None)
     queues={}
     if cfg:
@@ -141,7 +148,13 @@ def create_app(cfg=None, gateway=None):
             try: life=min(7200,max(0,int(data.get('expires_in',3600))-15))
             except (ValueError,TypeError): raise GatewayError('Invalid token expiry.')
             if life<1:raise GatewayError('Infor access token already expired.')
-            subject,name=gateway.user(token)
+            if cfg.operator_selection:
+                # Labels are not an asserted Infor identity. Each authenticated
+                # OAuth session receives a unique, private reservation owner.
+                # WMS reads still require the delegated warehouse permission.
+                subject,name='test:'+secrets.token_urlsafe(32),''
+            else:
+                subject,name=gateway.user(token)
         except GatewayError as exc:
             return HTMLResponse('<h2>SmartCount access unavailable</h2><p>'+escape(str(exc))+'</p><a href="/auth/start">Try again</a>',status_code=exc.status)
         sid=secrets.token_urlsafe(32)
@@ -156,7 +169,16 @@ def create_app(cfg=None, gateway=None):
         return resp
 
     def decorated(result,warehouse):
-        return {**result,'warehouse':warehouse,'warehouses':list(queues),'readOnly':cfg.read_only,'matchedOnly':cfg.matched_only}
+        return {**result,'warehouse':warehouse,'warehouses':list(queues),'readOnly':cfg.read_only,'matchedOnly':cfg.matched_only,
+                'operatorSelection':cfg.operator_selection,'operators':list(OPERATOR_LABELS) if cfg.operator_selection else [],
+                'operatorSelected':not cfg.operator_selection or result.get('username') in OPERATOR_LABELS}
+
+    def require_operator(request):
+        session=lookup(request)
+        if not session: raise HTTPException(401,'Infor session expired. Open SmartCount again.')
+        if cfg.operator_selection and session['name'] not in OPERATOR_LABELS:
+            raise HTTPException(409,'Select a test operator first.')
+        return session
 
     def warehouse_for(request):
         session=lookup(request)
@@ -164,6 +186,7 @@ def create_app(cfg=None, gateway=None):
         return session.get('warehouse')
 
     def queue_for(request):
+        require_operator(request)
         warehouse=warehouse_for(request)
         if warehouse not in queues: raise HTTPException(409,'Select a warehouse first.')
         return warehouse,queues[warehouse]
@@ -186,8 +209,24 @@ def create_app(cfg=None, gateway=None):
                     'scans':[],'taskRows':[],'attempt':1,'confirmed':False,'routeDone':False},None)
             return decorated(queues[warehouse].state(user),warehouse)
 
+    @app.post('/operator')
+    def select_operator(data:OperatorSelection,request:Request,user=Depends(mutation)):
+        if not cfg.operator_selection: raise HTTPException(403,'Test operator selection is not enabled.')
+        if data.operator not in OPERATOR_LABELS: raise HTTPException(400,'Choose Operator 1 through Operator 5.')
+        with routing_lock,authlock:
+            session=lookup(request)
+            if not session:raise HTTPException(401,'Infor session expired. Open SmartCount again.')
+            if session['name'] and session['name']!=data.operator:
+                raise HTTPException(409,'Sign out before selecting a different test operator.')
+            if any(other is not session and other['name'] in OPERATOR_LABELS for other in sessions.values()):
+                raise HTTPException(409,'Another test operator is active. Ask them to sign out first.')
+            session['name']=data.operator
+            selected=(session['subject'],session['name'],session['token'])
+            return state(request,selected)
+
     @app.post('/warehouse')
     def select_warehouse(data:WarehouseSelection,request:Request,user=Depends(mutation)):
+        require_operator(request)
         warehouse=data.warehouse
         if warehouse not in queues: raise HTTPException(400,'Choose a configured warehouse.')
         with routing_lock:
@@ -220,8 +259,18 @@ def create_app(cfg=None, gateway=None):
 
     @app.post('/logout')
     def logout(request:Request,user=Depends(mutation)):
-        with authlock:
-            s=sessions.pop(request.cookies.get(SESSION,''),None)
+        with routing_lock:
+            with authlock:
+                s=sessions.pop(request.cookies.get(SESSION,''),None)
+            if s and cfg.operator_selection:
+                # Test reservations are tied to this browser session, so an
+                # explicit sign-out discards them; never touches WMS.
+                for q in queues.values():
+                    with q.lock:
+                        for loc,job in list(q.s['jobs'].items()):
+                            if job['owner']==s['subject'] and loc not in q.pending:
+                                del q.s['jobs'][loc]
+                                q.rev+=1
         if s: gateway.revoke(s['token'])
         response=JSONResponse({'ok':True})
         response.delete_cookie(SESSION,path='/',secure=True,httponly=True,samesite='lax')

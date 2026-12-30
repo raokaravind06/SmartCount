@@ -30,6 +30,7 @@ class Config:
     read_only: bool = True
     warehouses: tuple[str,...] = ()
     matched_only: bool = True
+    operator_selection: bool = False
 
     @property
     def allowed_warehouses(self):
@@ -57,6 +58,12 @@ class Config:
         if read_only_raw not in ('true','false'):
             raise ValueError('Invalid SMARTCOUNT_READ_ONLY; use true or false')
         read_only=read_only_raw=='true'
+        operator_mode_raw=os.getenv('SMARTCOUNT_OPERATOR_SELECTION','false').strip().lower()
+        if operator_mode_raw not in ('true','false'):
+            raise ValueError('Invalid SMARTCOUNT_OPERATOR_SELECTION; use true or false')
+        operator_selection=operator_mode_raw=='true'
+        if operator_selection and not read_only:
+            raise ValueError('SMARTCOUNT_OPERATOR_SELECTION requires SMARTCOUNT_READ_ONLY=true')
         matched_only_raw=os.getenv('SMARTCOUNT_MATCHED_ONLY','true').strip().lower()
         if matched_only_raw not in ('true','false'):
             raise ValueError('Invalid SMARTCOUNT_MATCHED_ONLY; use true or false')
@@ -68,10 +75,10 @@ class Config:
         if allow_all_raw not in ('true','false'):
             raise ValueError('Invalid INFOR_ALLOW_ALL_AUTHENTICATED; use true or false')
         allow_all=allow_all_raw=='true'
-        role='' if allow_all else get('INFOR_OPERATOR_ROLE')
+        role='' if allow_all or operator_selection else get('INFOR_OPERATOR_ROLE')
         return cls(url('SMARTCOUNT_ORIGIN',True),url('INFOR_AUTHORIZE_URL'),url('INFOR_TOKEN_URL'),
-                   get('INFOR_CLIENT_ID'),get('INFOR_CLIENT_SECRET'),url('INFOR_IDENTITY_URL'),
+                   get('INFOR_CLIENT_ID'),get('INFOR_CLIENT_SECRET'),'' if operator_selection else url('INFOR_IDENTITY_URL'),
                    get('INFOR_TENANT'),role,wh,url('WMS_BASE_URL').rstrip('/'),
                    submit_url,os.getenv('INFOR_SCOPE','').strip(),os.getenv('INFOR_PKCE','true').lower()=='true',
                    https_url(revoke,'INFOR_REVOKE_URL') if revoke else '',
-                   https_url(portal,'INFOR_PORTAL_ORIGIN',True) if portal else '',allow_all,read_only,warehouses,matched_only)
+                   https_url(portal,'INFOR_PORTAL_ORIGIN',True) if portal else '',allow_all,read_only,warehouses,matched_only,operator_selection)

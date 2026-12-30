@@ -89,7 +89,7 @@ class Gateway:
         return normalize(rows,self.cfg.warehouse)
 
     def submit(self,token,body):
-        if self.cfg.read_only: raise GatewayError('Inbound-only mode: WMS submission disabled.',403)
+        if self.cfg.read_only or self.cfg.operator_selection: raise GatewayError('Inbound-only mode: WMS submission disabled.',403)
         if self.cfg.matched_only and not is_fully_matched(body,self.cfg.warehouse):
             raise GatewayError('Matched-only mode: variance or incomplete task snapshot cannot be submitted.',403)
         # Approved location-level receiver must map LPN presence/variance
