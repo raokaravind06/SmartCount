@@ -8,6 +8,7 @@ class Event(BaseModel):
     value: str = Field(default="", max_length=64)
     location: str | None = None
     revision: int = 0
+    warehouse: str | None = Field(default=None,max_length=48)
 
 def check(ok,message):
     if not ok: raise HTTPException(409,message)

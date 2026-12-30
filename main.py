@@ -1,5 +1,5 @@
 """SmartCount: Infor-delegated identity, memory-only counting, single worker."""
-import base64, hashlib, os, secrets, threading, time
+import base64, hashlib, os, secrets, threading, time, logging, re
 from pathlib import Path
 from urllib.parse import urlencode
 from fastapi import FastAPI, HTTPException, Depends, Request, Query
@@ -7,6 +7,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.exceptions import RequestValidationError
 from html import escape
 from config import Config
+from pydantic import BaseModel, Field
 from engine import Event
 from integration import Gateway, GatewayError
 from queue_state import Queue
@@ -15,17 +16,30 @@ ROOT=Path(__file__).resolve().parent
 SESSION='__Host-smartcount'
 PREAUTH='__Host-smartcount-auth'
 
+class WarehouseSelection(BaseModel):
+    warehouse: str = Field(min_length=1,max_length=48)
+
 def create_app(cfg=None, gateway=None):
     app=FastAPI(title='SmartCount',docs_url=None,redoc_url=None,openapi_url=None)
     if cfg is None:
         try: cfg=Config.from_env()
-        except ValueError: cfg=None
+        except ValueError as exc:
+            msg=str(exc)
+            # Only expose a checked environment-variable name in private logs.
+            logging.getLogger('uvicorn.error').warning('SmartCount configuration required: %s',
+                msg if re.fullmatch(r'Missing setting [A-Z0-9_]+',msg) else 'invalid setting value (check environment)')
+            cfg=None
     gateway=gateway or (Gateway(cfg) if cfg else None)
-    queue=Queue(gateway,cfg.warehouse) if cfg else None
-    app.state.queue=queue # test/operational inspection only, not exposed over HTTP
+    queues={}
+    if cfg:
+        for wh in cfg.allowed_warehouses:
+            wh_gateway=gateway if wh==cfg.warehouse else gateway.for_warehouse(wh)
+            queues[wh]=Queue(wh_gateway,wh,read_only=cfg.read_only,matched_only=cfg.matched_only)
+    app.state.queues=queues # internal only
     sessions={}
     flows={}
     authlock=threading.RLock()
+    routing_lock=threading.RLock()
 
     def fail_config():
         if not cfg: raise HTTPException(503,'SmartCount is not configured. Contact your Infor/Azure administrator.')
@@ -128,11 +142,6 @@ def create_app(cfg=None, gateway=None):
             except (ValueError,TypeError): raise GatewayError('Invalid token expiry.')
             if life<1:raise GatewayError('Infor access token already expired.')
             subject,name=gateway.user(token)
-            if cfg.allow_all_authenticated:
-                # No custom role: require this user's delegated WMS read
-                # access before exposing the shared queue. Do not import or
-                # mutate counts; the operator must still click Pull.
-                gateway.pull(token)
         except GatewayError as exc:
             return HTMLResponse('<h2>SmartCount access unavailable</h2><p>'+escape(str(exc))+'</p><a href="/auth/start">Try again</a>',status_code=exc.status)
         sid=secrets.token_urlsafe(32)
@@ -140,23 +149,74 @@ def create_app(cfg=None, gateway=None):
             cleanup()
             if len(sessions)>=2000:raise HTTPException(503,'Too many active sessions.')
             sessions.pop(request.cookies.get(SESSION,''),None)
-            sessions[sid]={'subject':subject,'name':name,'token':token,'expires':time.monotonic()+life}
+            sessions[sid]={'subject':subject,'name':name,'token':token,'expires':time.monotonic()+life,'warehouse':None}
         resp=RedirectResponse('/',status_code=303)
         resp.set_cookie(SESSION,sid,max_age=life,path='/',secure=True,httponly=True,samesite='lax')
         resp.delete_cookie(PREAUTH,path='/',secure=True,httponly=True,samesite='lax')
         return resp
 
+    def decorated(result,warehouse):
+        return {**result,'warehouse':warehouse,'warehouses':list(queues),'readOnly':cfg.read_only,'matchedOnly':cfg.matched_only}
+
+    def warehouse_for(request):
+        session=lookup(request)
+        if not session: raise HTTPException(401,'Infor session expired. Open SmartCount again.')
+        return session.get('warehouse')
+
+    def queue_for(request):
+        warehouse=warehouse_for(request)
+        if warehouse not in queues: raise HTTPException(409,'Select a warehouse first.')
+        return warehouse,queues[warehouse]
+
+    def other_reservation(user,warehouse):
+        # All routing operations using this check hold the app routing lock.
+        for wh,q in queues.items():
+            if wh==warehouse: continue
+            with q.lock:
+                q._expire()
+                if any(j['owner']==user[0] for j in q.s['jobs'].values()):
+                    raise HTTPException(409,'Resume or release your active count in its warehouse before switching.')
+
     @app.get('/state')
-    def state(user=Depends(authorized)):
-        return queue.state(user)
+    def state(request:Request,user=Depends(authorized)):
+        with routing_lock:
+            warehouse=warehouse_for(request)
+            if warehouse not in queues:
+                return decorated({'username':user[1],'location':None,'pulled':False,'pending':False,
+                    'scans':[],'taskRows':[],'attempt':1,'confirmed':False,'routeDone':False},None)
+            return decorated(queues[warehouse].state(user),warehouse)
+
+    @app.post('/warehouse')
+    def select_warehouse(data:WarehouseSelection,request:Request,user=Depends(mutation)):
+        warehouse=data.warehouse
+        if warehouse not in queues: raise HTTPException(400,'Choose a configured warehouse.')
+        with routing_lock:
+            other_reservation(user,warehouse)
+            queue=queues[warehouse]
+            # Verify this user's delegated access before exposing any shared
+            # task data. Discard the read result; the Pull button imports tasks.
+            queue.gateway.pull(user[2])
+            with authlock:
+                session=lookup(request)
+                if not session: raise HTTPException(401,'Infor session expired. Open SmartCount again.')
+                session['warehouse']=warehouse
+            return decorated(queue.state(user),warehouse)
 
     @app.post('/pull')
-    def pull(user=Depends(mutation)):
-        return queue.pull(user)
+    def pull(data:WarehouseSelection,request:Request,user=Depends(mutation)):
+        with routing_lock:
+            warehouse,queue=queue_for(request)
+            if data.warehouse!=warehouse: raise HTTPException(409,'Warehouse changed. Refresh the application.')
+            other_reservation(user,warehouse)
+            return decorated(queue.pull(user),warehouse)
 
     @app.post('/event')
-    def event(data:Event,user=Depends(mutation)):
-        return queue.event(data,user)
+    def event(data:Event,request:Request,user=Depends(mutation)):
+        with routing_lock:
+            warehouse,queue=queue_for(request)
+            if data.warehouse!=warehouse: raise HTTPException(409,'Warehouse changed. Refresh the application.')
+            other_reservation(user,warehouse)
+            return decorated(queue.event(data,user),warehouse)
 
     @app.post('/logout')
     def logout(request:Request,user=Depends(mutation)):

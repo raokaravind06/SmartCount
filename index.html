@@ -71,14 +71,17 @@ function travel(backwards){reverse=backwards;return rfEvent('next',reverse?'reve
 function render(){
  if(!s)return
  const loc=safe(s.location||lastLoc)
- const title={menu:'Main menu',direction:'Direction of travel',loc:'Go to location',scan:'Scan each case',exit:'Exit count?',result:'Count complete',pending:'WMS submission pending',done:'Route complete'}[screen]
+ const title={warehouse:'Select warehouse',menu:'Main menu',direction:'Direction of travel',loc:'Go to location',scan:'Scan each case',exit:'Exit count?',result:s.completion?.deferred?'Variance deferred':s.readOnly?'Test count complete':'Count complete',pending:'WMS submission pending',done:'Route complete'}[screen]
  const prev=action('Main menu',"pageTo('menu')")
  const exit=action('Exit (Esc)','requestExit()')
  const go=action('Reserve cycle count '+I('arrow-right'),"pageTo('direction')",'primary')
  let body=''
- if(screen==='menu'){
+ if(screen==='warehouse'){
+  body='<form id="warehouseForm"><label for="warehouse">Warehouse</label><select id="warehouse" style="display:block;width:100%;margin:8px 0 14px" required>'+s.warehouses.map(w=>'<option value="'+safe(w)+'" '+(w===s.warehouse?'selected':'')+'>'+safe(w)+'</option>').join('')+'</select><button class="primary wide" '+(busy?'disabled':'')+'>Continue</button></form>'
+ }else if(screen==='menu'){
   body=action('Pull Cycle Count Tasks','pullTasks()',s.pulled?'':'primary')
   if(s.pulled)body+=go
+  body+=action('Change warehouse',"pageTo('warehouse')")
  }else if(screen==='direction'){
   body=action('Forward · A–Z',"travel(false)",'primary')+action('Reverse · Z–A',"travel(true)")+prev
  }else if(screen==='loc'||screen==='scan'){
@@ -93,15 +96,16 @@ function render(){
  }else if(screen==='pending'){
   body='<h1 class="big">'+loc+'</h1><p>Your final count is retained in memory. Do not recount or release until WMS confirms submission.</p>'+action('Retry submission',"rfEvent('retry')",'primary')+action('Sign out and reconnect to Infor',"logout()")
  }else if(screen==='done'){
-  body='<p>'+(s.routeDone?'All cycle counts complete.':'No locations available.')+'</p>'+(s.held?'<p>New tasks are waiting. Return to the menu and pull again.</p>':'')+prev
+  body='<p>'+(s.routeDone?(s.deferredCount?s.deferredCount+' location(s) deferred; WMS tasks still pending.':'All locations in this route processed.'):'No locations available.')+'</p>'+(s.held?'<p>New tasks are waiting. Return to the menu and pull again.</p>':'')+prev
  }else if(screen==='result'){
   const r=s.completion
-  body='<h1 class="big">'+safe(lastLoc)+'</h1>'+(r?`<p>${r.caseCount} cases · ${r.attempts} count(s)</p>`+(r.moves.length?'<hr>'+r.moves.map(m=>`<div class="line"><b>${safe(m.id)}</b> · ${safe(m.kind.replaceAll('_',' '))}<p>${safe(m.source)} → ${safe(m.target)}${m.source==='UNKNOWN'?' · Unverified LPN':''}</p></div>`).join(''):'<p>Exact LPN match</p>')+'<small>WMS submission acknowledged</small>':'<p>Count summary unavailable.</p>')+
+  body='<h1 class="big">'+safe(lastLoc)+'</h1>'+(r?.deferred?'<p>NOT posted. Review this variance in WMS.</p>':'')+(r?`<p>${r.caseCount} cases · ${r.attempts} count(s)</p>`+(r.moves.length?'<hr>'+((r.deferred||s.readOnly)?'<p>Proposed movements only — not posted to WMS.</p>':'')+r.moves.map(m=>`<div class="line"><b>${safe(m.id)}</b> · ${safe(m.kind.replaceAll('_',' '))}<p>${safe(m.source)} → ${safe(m.target)}${m.source==='UNKNOWN'?' · Unverified LPN':''}</p></div>`).join(''):'<p>Exact LPN match</p>')+'<small>WMS submission acknowledged</small>':'<p>Count summary unavailable.</p>')+
   '<form id="nextForm"><button class="primary wide" id="nextButton" '+(busy?'disabled':'')+'>Next Location '+I('arrow-right')+'</button></form>'+prev
  }
- $('shell').innerHTML=logo+'<nav></nav><div class="flex"><b>'+safe(s.username)+'</b>'+(!s.location?'<button onclick="logout()">Sign out</button>':'')+'</div>'
+ $('shell').innerHTML=logo+'<nav></nav><div class="flex"><b>'+safe(s.username)+'</b>'+(s.warehouse?'<small>'+safe(s.warehouse)+'</small>':'')+(!s.location?'<button onclick="logout()">Sign out</button>':'')+'</div>'
  app.innerHTML=`<div class="rfWrap"><div><section class="panel scanner rfCard"><div class="row"><small class="kicker">SmartCount RF</small>${tag('Operator','violet')}</div><h1>${title}</h1><div role="status" id="msg" class="banner ${alertText?'warn':'good'}"></div>${body}</section></div></div>`
- $('msg').textContent=alertText||feed
+ $('msg').textContent=(s.readOnly?'INBOUND TEST ONLY — no WMS results will be sent. ':s.matchedOnly?'MATCHED-ONLY OUTBOUND — variance locations are not posted. ':'')+(alertText||feed)
+ if($('warehouseForm'))$('warehouseForm').onsubmit=e=>{e.preventDefault();selectWarehouse($('warehouse').value)}
  if($('rfForm')){$('rfForm').onsubmit=e=>{e.preventDefault();rfEvent('scan',$('scan').value.trim().toUpperCase())};$('scan').focus({preventScroll:true})}
  if($('nextForm')){$('nextForm').onsubmit=e=>{e.preventDefault();rfEvent('next',reverse?'reverse':'forward')};$('nextButton').focus({preventScroll:true})}
 }
@@ -112,9 +116,16 @@ async function api(path,data){
  if(!r.ok){const e=Error(typeof j.detail==='string'?j.detail:'Check input values');e.status=r.status;throw e}
  return j
 }
+async function selectWarehouse(warehouse){
+ if(busy)return
+ busy=true;alertText='';feed='Checking warehouse access…';render()
+ try{s=await api('warehouse',{warehouse});screen=s.pending?'pending':s.location?(s.confirmed?'scan':'loc'):'menu';lastLoc=s.location;feed=s.message}
+ catch(e){alertText=e.message;feed=''}
+ finally{busy=false;render()}
+}
 async function pullTasks(){
  if(busy)return;busy=true;alertText='';feed='Pulling pending tasks from WMS…';render()
- try{s=await api('pull',{});feed=s.message}
+ try{s=await api('pull',{warehouse:s.warehouse});feed=s.message}
  catch(e){alertText=e.message;feed=''}
  finally{busy=false;render()}
 }
@@ -129,7 +140,7 @@ async function rfEvent(a,v=''){
  busy=true;alertText=feed=''
  const old=s.location
  try{
- const next=await api('event',{action:a,value:v,location:a==='next'?null:old,revision:s.revision})
+ const next=await api('event',{action:a,value:v,location:a==='next'?null:old,revision:s.revision,warehouse:s.warehouse})
  s=next
  if(s.pending){lastLoc=s.location;screen='pending';alertText=s.message}
  else if(a==='next'){screen=s.location?'loc':'done';lastLoc=s.location}
@@ -145,7 +156,7 @@ async function rfEvent(a,v=''){
  alertText=e.message
  if(e.status===409&&['next','scan','finish','release','retry'].includes(a)){
    try{s=await api('state')
-       screen=s.pending?'pending':s.location?(s.confirmed?'scan':'loc'):'direction'
+       screen=!s.warehouse?'warehouse':s.pending?'pending':s.location?(s.confirmed?'scan':'loc'):'direction'
        lastLoc=s.location
    }catch(refreshError){alertText=refreshError.message}
  }
@@ -159,7 +170,7 @@ async function logout(){
 async function init(){
  $('shell').innerHTML=logo
  app.innerHTML='<div class="panel pad rfWrap"><p>Connecting to Infor…</p></div>'
- try{s=await api('state');screen=s.pending?'pending':s.location?(s.confirmed?'scan':'loc'):'menu';lastLoc=s.location;render()}
+ try{s=await api('state');screen=!s.warehouse?'warehouse':s.pending?'pending':s.location?(s.confirmed?'scan':'loc'):'menu';lastLoc=s.location;render()}
  catch(e){app.innerHTML='<div class="panel pad rfWrap"><h2>SmartCount unavailable</h2><p>'+safe(e.message)+'</p><a href="/auth/start">Reconnect to Infor</a></div>'}
 }
 init()

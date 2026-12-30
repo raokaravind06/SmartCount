@@ -17,7 +17,7 @@ Configure Azure app settings using the approved tenant .ionapi metadata:
 - `INFOR_REVOKE_URL`: pu + or, optional; validate token revocation contract
 - `INFOR_TENANT`: ti
 - `INFOR_OPERATOR_ROLE`: exact authorized security role (required by default)
-- `INFOR_ALLOW_ALL_AUTHENTICATED`: set `true` only for an approved same-tenant, same-warehouse pilot with no separate SmartCount role; the app ignores the operator role, verifies tenant and caller identity, and makes a delegated, read-only WMS task-list permission check before session creation. The Pull button is unchanged. All authorized users must have access to the same complete warehouse task set; do not use this shared queue for different row-level access scopes.
+- `INFOR_ALLOW_ALL_AUTHENTICATED`: set `true` only for an approved same-tenant, same-warehouse pilot with no separate SmartCount role; the app ignores the operator role, verifies tenant and caller identity, and makes a delegated, read-only WMS task-list permission check at warehouse selection, before access to shared task data. The Pull button is unchanged. All authorized users must have access to the same complete warehouse task set; do not use this shared queue for different row-level access scopes.
 - `SMARTCOUNT_ORIGIN`: public HTTPS app origin, no path
 - `INFOR_SCOPE`: tenant-approved OAuth scope when required
 - `INFOR_PKCE`: true by default; verify S256 support for the tenant's confidential Web app. Only if unsupported and approved, set false for the registered confidential code flow.
@@ -42,7 +42,7 @@ Official references:
 
 ## 3. WMS task pull
 The supplied SCE-WM-REST-API.json specifies `POST /{warehouse}/tasks/list`, returning TaskDetailDTO[]. Set `WMS_BASE_URL` to the approved gateway suite prefix, before the warehouse path. Typically the suffix is `/WM/wmwebservice_rest`. The previously used tenant URL and credentials are not included in this repository.
-`WMS_WAREHOUSE=wmwhse5` is the earlier test warehouse; confirm before deploying.
+`WMS_WAREHOUSES=wmwhse5` is an example allowlist. Use a comma-separated list of approved actual codes. The user selects a warehouse after authentication. `WMS_WAREHOUSE` is a legacy single-code fallback. Task queues and reservations remain separate per warehouse.
 
 Request:
 ```json
@@ -50,7 +50,13 @@ Request:
 ```
 The app validates task key, pending status, CC type, warehouse, location and LPN. Rows with missing, null, empty or whitespace-only `fromid` (From LPN) are excluded on the server after the WMS response; location-only counts are not imported. The API must return the complete eligible list (not a silently truncated page); current tested cap is 5,000 task rows. Test pagination/limits with the tenant. The app does not make any WMS status change at pull.
 
-## 4. WMS final submission — required mapping
+## 4. Inbound-only testing (default)
+Set `SMARTCOUNT_READ_ONLY=true`. `WMS_RESULT_URL` is unused and can be left empty. Count and recount results are simulated in RAM, clearly marked not posted. No WMS result is transmitted.
+
+## 5. Matched-only outbound pilot
+After confirming the receiver contract in DEM, set `SMARTCOUNT_READ_ONLY=false`, `SMARTCOUNT_MATCHED_ONLY=true`, and `WMS_RESULT_URL` to the approved receiver. Exact membership of all eligible nonblank LPN tasks is required, including no missing/found/movements. A variance defers the whole location locally: no partial task submission, LOSTCASE adjustment, or unknown-LPN transaction. A fresh pull may fetch those tasks again. The receiver must revalidate current WMS tasks and the delegated operator.
+
+## 6. WMS final submission — required mapping for future live mode
 `WMS_RESULT_URL` must be an approved **location-level HTTPS receiver** via ION API Gateway/custom WMS endpoint. It must execute the actual WMS transaction under delegated operator authorization. The existing source only sent a location.completed event to a Postman mock, and the known NSPRFTCC01/02 quantity-oriented procedures are not enough evidence to safely implement missing/extra/unknown LPN movements. The app therefore does **not** guess those actions or call procedures with fabricated quantities.
 
 Request example (fictional task IDs / LPNs):
@@ -86,5 +92,5 @@ Only after the complete WMS transaction has committed, return:
 ```
 An HTTP 200 alone is not accepted. If the outcome is unclear, retry using the same event ID and reconcile before counting again. Never point this at a generic REST API merely to make the app report success.
 
-## 5. Pilot acceptance
+## 7. Pilot acceptance
 Use DEM/test WMS only at first. Test with the real delegated operator, including permissions, expired session, 3 simultaneous claims, exact match, consecutive recounts, fourth-pass final, missing to LOSTCASE, recovered LPN, extra known, extra unknown, all-blank LPN response, mixed valid/blank LPN response, duplicate task pull, delayed acknowledgement, response lost after commit, and restart/recovery. Verify WMS task status/inventory/history after each. Avoid native RF on the same tasks during the pilot.

@@ -2,12 +2,14 @@
 import copy, hashlib, json, threading, time
 from fastapi import HTTPException
 from engine import Event, apply, fresh, check
-from integration import GatewayError
+from integration import GatewayError, is_fully_matched
 
 class Queue:
-    def __init__(self, gateway, warehouse, lease_seconds=1800):
+    def __init__(self, gateway, warehouse, lease_seconds=1800, read_only=False, matched_only=False):
         self.gateway=gateway
         self.warehouse=warehouse
+        self.read_only=read_only
+        self.matched_only=matched_only
         self.lock=threading.RLock()
         self.s=fresh()
         self.inventory={}
@@ -47,6 +49,7 @@ class Queue:
                     rfLocations=[],completed=summary is not None,completion=summary,
                     escalated=False,routeDone=self.pulled and not self._active(),
                     pulled=self.pulled,pending=loc in self.pending,held=len(self.held),
+                    deferredCount=sum(bool(r.get('deferred')) for r in self.s['results']),
                     message=message or self.message,confirmed=job.get('confirmed',False),
                     scans=list(job.get('scans',[])),attempt=job.get('attempt',1))
 
@@ -102,7 +105,8 @@ class Queue:
                 # Re-query WMS for a new route. Previously held task IDs must
                 # be reconsidered only if they are still pending in WMS.
                 previous=self.seen
-                self.seen={k:v for k,v in previous.items() if k not in self.held}
+                deferred={r['location'] for r in self.s['results'] if r.get('deferred')}
+                self.seen={} if self.read_only else {k:v for k,v in previous.items() if k not in self.held and v['fromloc'] not in deferred}
                 try: n=self._add(incoming,self.rev,True)
                 except Exception:
                     self.seen=previous
@@ -119,7 +123,10 @@ class Queue:
             return self._view(user,message=self.message)
 
     def _submit(self,user,loc):
+        if self.read_only: raise GatewayError('Inbound-only mode: WMS submission disabled.',403)
         pending=self.pending[loc]
+        if self.matched_only and not is_fully_matched(pending['body'],self.warehouse):
+            raise GatewayError('Matched-only mode blocked a non-matching result.',403)
         # Never recompute the final count or change its event ID on retry.
         try:
             self.gateway.submit(user[2],pending['body'])
@@ -138,7 +145,7 @@ class Queue:
         del self.s['jobs'][loc]
         del self.pending[loc]
         self.rev+=1
-        summary=dict(location=loc,caseCount=len(result['counted']),attempts=result['attempts'],moves=result['moves'])
+        summary=dict(location=loc,caseCount=len(result['counted']),attempts=result['attempts'],moves=result['moves'],posted=True)
         self.message=loc+' submitted to WMS.'
         return self._view(user,message=self.message,summary=summary)
 
@@ -183,6 +190,14 @@ class Queue:
             s=apply(s,event,subject,self.inventory,list(self.tasks.values()))
             if event.action=='finish' and s['location'] is None:
                 result=s['results'][-1]
+                if self.read_only:
+                    # Test both count and recount rules locally, never send a
+                    # result to WMS and never report external acknowledgement.
+                    self.s=s
+                    self.rev+=1
+                    summary=dict(location=loc,caseCount=len(result['counted']),attempts=result['attempts'],moves=result['moves'],posted=False)
+                    self.message=loc+' test count complete. NOT posted to WMS.'
+                    return self._view(user,message=self.message,summary=summary)
                 # deterministic event ID across retries and restarts for
                 # the same task snapshot and exact counted set.
                 tasks=[t['original'] for t in self.tasks.values() if t['fromloc']==loc]
@@ -193,6 +208,19 @@ class Queue:
                           location=loc,attempts=result['attempts'],counted=result['counted'],
                           missing=result['missing'],found=result['found'],moves=result['moves'],
                           history=result['history'],batch_ids=self.groups.get(loc,[]))
+                if self.matched_only and not is_fully_matched(body,self.warehouse):
+                    # Do not commit the speculative LOSTCASE/found/movement
+                    # deltas calculated by the count engine. Defer only this
+                    # location in the current route; every WMS task remains
+                    # pending and can be fetched again on a fresh pull.
+                    del self.s['jobs'][loc]
+                    self.s['results'].append(dict(location=loc,deferred=True,counted=[],found={},moves=[],
+                                                  deferred_result=result))
+                    self.rev+=1
+                    self.message=loc+' variance deferred. NOT posted to WMS; tasks remain pending.'
+                    summary=dict(location=loc,caseCount=len(result['counted']),attempts=result['attempts'],
+                                 moves=result['moves'],posted=False,deferred=True)
+                    return self._view(user,message=self.message,summary=summary)
                 self.pending[loc]={'body':body,'result':result}
                 # Keep existing revision until ack so the current screen
                 # may retry. UI gets a pending state even on failed delivery.

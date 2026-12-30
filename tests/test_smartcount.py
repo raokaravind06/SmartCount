@@ -9,14 +9,14 @@ from urllib.parse import urlparse,parse_qs
 from fastapi.testclient import TestClient
 from config import Config
 from engine import Event
-from integration import GatewayError, normalize, Gateway
+from integration import GatewayError, normalize, Gateway, is_fully_matched
 from main import create_app
 from queue_state import Queue
 import httpx
 
 CFG=Config('https://smartcount.test','https://infor.test/authorize','https://infor.test/token',
            'example-client','test-secret','https://infor.test/identity','DEM','SmartCount-Operator',
-           'wmwhse5','https://infor.test/tenant/WM/wmwebservice_rest','https://infor.test/result')
+           'wmwhse5','https://infor.test/tenant/WM/wmwebservice_rest','https://infor.test/result',read_only=False,matched_only=False)
 def rows(*items):
     return [dict(taskdetailkey=f'T{i}',tasktype='CC',status='0',whseid='wmwhse5',fromloc=loc,fromid=lpn,
                  sku='SK001',storerkey='TEST',lot='LOT1',uom='6',packkey='1-20',qty=10)
@@ -194,6 +194,78 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(q.tasks,{})
 
 
+class MatchedOnlyTests(unittest.TestCase):
+    def setUp(self):
+        self.g=FakeGateway(rows(('AR001','L1'),('AR001','L2'),('AR002','L3')))
+        self.q=Queue(self.g,CFG.warehouse,matched_only=True)
+        self.user=USERS[0]
+        self.q.pull(self.user)
+
+    def evt(self,action,st=None,value=''):
+        st=st or {}
+        return self.q.event(Event(action=action,value=value,location=st.get('location'),revision=st.get('revision',0)),self.user)
+    def claim(self,loc):
+        a=self.evt('next')
+        self.assertEqual(a['location'],loc)
+        return self.evt('scan',a,loc)
+    def count(self,a,scans):
+        for barcode in scans:a=self.evt('scan',a,barcode)
+        return self.evt('finish',a)
+
+    def test_exact_match_posts_all_tasks_and_acknowledges(self):
+        a=self.count(self.claim('AR001'),['L1','L2'])
+        self.assertTrue(a['completed'])
+        self.assertTrue(a['completion']['posted'])
+        self.assertEqual(len(self.g.submissions),1)
+        body=self.g.submissions[0][1]
+        self.assertTrue(is_fully_matched(body,CFG.warehouse))
+        self.assertEqual(len(body['tasks']),2)
+        self.assertEqual(body['moves'],[])
+
+    def test_missing_defers_entire_location_and_does_not_move_lostcase(self):
+        a=self.count(self.claim('AR001'),['L1'])
+        a=self.count(a,['L1'])
+        self.assertTrue(a['completion']['deferred'])
+        self.assertFalse(a['completion']['posted'])
+        self.assertEqual(self.g.submissions,[])
+        self.assertEqual(self.q.pending,{})
+        self.assertEqual(self.q.s.get('lost_locks',{}),{})
+        self.assertEqual(self.q.s.get('positions',{}),{})
+        self.assertEqual(a['deferredCount'],1)
+        self.assertNotIn('AR001',self.q.s['jobs'])
+        b=self.count(self.claim('AR002'),['L3'])
+        self.assertTrue(b['completion']['posted'])
+        self.assertEqual(len(self.g.submissions),1)
+        self.assertEqual(self.g.submissions[0][1]['location'],'AR002')
+        self.q.pull(self.user)
+        self.assertEqual(self.evt('next')['location'],'AR001')
+
+    def test_known_extra_does_not_block_actual_location(self):
+        a=self.count(self.claim('AR001'),['L1','L2','L3'])
+        a=self.count(a,['L1','L2','L3'])
+        self.assertTrue(a['completion']['deferred'])
+        self.assertEqual(self.g.submissions,[])
+        self.assertEqual(self.q.s.get('positions',{}),{})
+        b=self.count(self.claim('AR002'),['L3'])
+        self.assertTrue(b['completion']['posted'])
+        self.assertEqual(len(self.g.submissions),1)
+
+    def test_unknown_lpn_and_fourth_count_variance_never_sent(self):
+        a=self.claim('AR001')
+        for scans in (['L1'],['L2'],['L1','UNKNOWN'],['UNKNOWN']):
+            a=self.count(a,scans)
+        self.assertEqual(a['completion']['attempts'],4)
+        self.assertTrue(a['completion']['deferred'])
+        self.assertEqual(self.g.submissions,[])
+
+    def test_final_exact_after_recount_can_post(self):
+        a=self.count(self.claim('AR001'),['L1'])
+        a=self.count(a,['L1','L2'])
+        self.assertEqual(a['attempt'],3)
+        a=self.count(a,['L2','L1'])
+        self.assertTrue(a['completion']['posted'])
+        self.assertEqual(len(self.g.submissions),1)
+
 class AuthTests(unittest.TestCase):
     def setUp(self):
         self.g=FakeGateway(rows(('AR001','L1')))
@@ -217,9 +289,12 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(self.c.get('/').headers['location'],'/auth/start')
         self.login()
         self.assertEqual(self.c.get('/state').json()['username'],'infor-user')
-        self.assertEqual(self.c.post('/pull').status_code,403)
-        self.assertEqual(self.c.post('/pull',headers=self.headers).status_code,200)
-        self.assertEqual(self.c.post('/event',headers=self.headers,json={'action':'next'}).json()['location'],'AR001')
+        self.assertIsNone(self.c.get('/state').json()['warehouse'])
+        self.assertEqual(self.c.post('/pull',headers=self.headers,json={'warehouse':self.c.get('/state').json().get('warehouse') or 'wmwhse5'}).status_code,409)
+        self.assertEqual(self.c.post('/warehouse',headers=self.headers,json={'warehouse':'wmwhse5'}).status_code,200)
+        self.assertEqual(self.c.post('/pull',json={'warehouse':'wmwhse5'}).status_code,403)
+        self.assertEqual(self.c.post('/pull',headers=self.headers,json={'warehouse':self.c.get('/state').json().get('warehouse') or 'wmwhse5'}).status_code,200)
+        self.assertEqual(self.c.post('/event',headers=self.headers,json={'action':'next','warehouse':'wmwhse5'}).json()['location'],'AR001')
         self.assertEqual(self.c.post('/logout',headers=self.headers).status_code,200)
         self.assertEqual(self.c.get('/state').status_code,401)
     def test_forged_identity_rejected(self):
@@ -244,22 +319,71 @@ class AuthTests(unittest.TestCase):
         self.assertNotIn('test-secret',r.text)
         self.assertNotIn('delegated-infor-user',r.text)
 
-    def test_roleless_login_requires_wms_read_access(self):
+    def test_roleless_warehouse_selection_requires_wms_read_access(self):
         self.app=create_app(replace(CFG,role='',allow_all_authenticated=True),self.g)
         self.c=TestClient(self.app,base_url=CFG.public_origin,follow_redirects=False)
-        self.g.pull_denied=True
-        st=self.state_code()
-        r=self.c.get('/auth/callback',params={'code':'u','state':st})
-        self.assertEqual(r.status_code,403)
-        self.assertEqual(self.c.get('/state').status_code,401)
-        self.g.pull_denied=False
         self.login()
+        self.g.pull_denied=True
+        r=self.c.post('/warehouse',headers=self.headers,json={'warehouse':'wmwhse5'})
+        self.assertEqual(r.status_code,403)
+        self.assertIsNone(self.c.get('/state').json()['warehouse'])
+        self.assertEqual(self.c.post('/event',headers=self.headers,json={'action':'next','warehouse':'wmwhse5'}).status_code,409)
+        self.g.pull_denied=False
+        self.assertEqual(self.c.post('/warehouse',headers=self.headers,json={'warehouse':'wmwhse5'}).status_code,200)
         self.assertEqual(self.g.pull_calls,2)
         self.assertFalse(self.c.get('/state').json()['pulled'])
         self.assertEqual(self.g.submissions,[])
-        self.assertEqual(self.c.post('/pull',headers=self.headers).status_code,200)
+        self.assertEqual(self.c.post('/pull',headers=self.headers,json={'warehouse':self.c.get('/state').json().get('warehouse') or 'wmwhse5'}).status_code,200)
         self.assertTrue(self.c.get('/state').json()['pulled'])
         self.assertEqual(self.g.pull_calls,3)
+
+    def test_multiwarehouse_read_only_and_isolation(self):
+        alt=FakeGateway(rows(('AR001','L2')))
+        self.g.for_warehouse=lambda warehouse: alt
+        cfg=replace(CFG,read_only=True,submit_url='',warehouses=('wmwhse5','wmwhse6'))
+        self.app=create_app(cfg,self.g)
+        self.c=TestClient(self.app,base_url=CFG.public_origin,follow_redirects=False)
+        self.login()
+        self.assertEqual(self.c.get('/state').json()['warehouses'],['wmwhse5','wmwhse6'])
+        def select(w):
+            return self.c.post('/warehouse',headers=self.headers,json={'warehouse':w})
+        def evt(action,st=None,value=''):
+            st=st or {}
+            return self.c.post('/event',headers=self.headers,json={'action':action,'value':value,'warehouse':self.c.get('/state').json()['warehouse'],
+                'location':st.get('location'),'revision':st.get('revision',0)})
+        self.assertEqual(select('unauthorized').status_code,400)
+        self.assertEqual(select('wmwhse5').status_code,200)
+        self.assertEqual(self.c.post('/pull',headers=self.headers,json={'warehouse':self.c.get('/state').json().get('warehouse') or 'wmwhse5'}).status_code,200)
+        a=evt('next').json()
+        self.assertEqual(a['warehouse'],'wmwhse5')
+        self.assertEqual(a['location'],'AR001')
+        self.assertEqual(select('wmwhse6').status_code,409)
+        a=evt('scan',a,'AR001').json()
+        a=evt('scan',a,'L1').json()
+        a=evt('finish',a).json()
+        self.assertTrue(a['readOnly'])
+        self.assertTrue(a['completed'])
+        self.assertIn('NOT posted',a['message'])
+        self.assertEqual(self.g.submissions,[])
+        self.assertEqual(select('wmwhse6').status_code,200)
+        self.assertEqual(self.c.post('/event',headers=self.headers,json={'action':'next','warehouse':'wmwhse5'}).status_code,409)
+        self.assertEqual(self.c.post('/pull',headers=self.headers,json={'warehouse':'wmwhse5'}).status_code,409)
+        self.assertFalse(self.c.get('/state').json()['pulled'])
+        self.assertEqual(self.c.post('/pull',headers=self.headers,json={'warehouse':self.c.get('/state').json().get('warehouse') or 'wmwhse5'}).status_code,200)
+        b=evt('next').json()
+        self.assertEqual(b['warehouse'],'wmwhse6')
+        self.assertEqual(b['location'],'AR001')
+        b=evt('scan',b,'AR001').json()
+        b=evt('scan',b,'L2').json()
+        b=evt('finish',b).json()
+        self.assertTrue(b['completed'])
+        self.assertEqual(alt.submissions,[])
+        self.assertEqual(select('wmwhse5').status_code,200)
+        self.assertTrue(self.c.get('/state').json()['routeDone'])
+        # Read-only test can be repeated; WMS itself has not completed tasks.
+        self.assertEqual(self.c.post('/pull',headers=self.headers,json={'warehouse':self.c.get('/state').json().get('warehouse') or 'wmwhse5'}).status_code,200)
+        self.assertEqual(evt('next').json()['location'],'AR001')
+
 
 class ConfigTests(unittest.TestCase):
     def test_roleless_mode_explicit_and_default_fail_closed(self):
@@ -278,6 +402,23 @@ class ConfigTests(unittest.TestCase):
             os.environ['INFOR_OPERATOR_ROLE']='Existing-WMS-Role'
             self.assertFalse(Config.from_env().allow_all_authenticated)
             self.assertEqual(Config.from_env().role,'Existing-WMS-Role')
+    def test_inbound_only_default_and_warehouse_allowlist(self):
+        env={'SMARTCOUNT_ORIGIN':'https://smartcount.test','INFOR_AUTHORIZE_URL':'https://infor.test/auth',
+             'INFOR_TOKEN_URL':'https://infor.test/token','INFOR_CLIENT_ID':'client','INFOR_CLIENT_SECRET':'secret',
+             'INFOR_IDENTITY_URL':'https://infor.test/user','INFOR_TENANT':'DEM','WMS_WAREHOUSES':'wmwhse5,wmwhse6',
+             'WMS_BASE_URL':'https://infor.test/wms','INFOR_ALLOW_ALL_AUTHENTICATED':'true'}
+        with patch.dict(os.environ,env,clear=True):
+            cfg=Config.from_env()
+            self.assertTrue(cfg.read_only)
+            self.assertTrue(cfg.matched_only)
+            self.assertEqual(cfg.submit_url,'')
+            self.assertEqual(cfg.allowed_warehouses,('wmwhse5','wmwhse6'))
+            os.environ['WMS_WAREHOUSES']='wmwhse5,WMWHSE5'
+            with self.assertRaises(ValueError): Config.from_env()
+            os.environ['WMS_WAREHOUSES']='wmwhse5'
+            os.environ['SMARTCOUNT_READ_ONLY']='false'
+            with self.assertRaisesRegex(ValueError,'WMS_RESULT_URL'): Config.from_env()
+
 
 class GatewayTests(unittest.TestCase):
     def test_roleless_identity_same_tenant_only(self):
@@ -305,6 +446,55 @@ class GatewayTests(unittest.TestCase):
         pulled=g.pull('abc')
         self.assertEqual(set(pulled),{'T1'})
         self.assertEqual(pulled['T1']['fromid'],'L1')
+    def test_read_only_gateway_blocks_submission_without_network(self):
+        def forbidden(req):
+            self.fail('Network request must never occur in read-only submission')
+        g=Gateway(replace(CFG,read_only=True),httpx.Client(transport=httpx.MockTransport(forbidden)))
+        with self.assertRaises(GatewayError) as error:
+            g.submit('abc',{'event_id':'expected'})
+        self.assertEqual(error.exception.status,403)
+
+    def test_read_only_queue_recount_does_not_post(self):
+        g=FakeGateway(rows(('AR001','L1'),('AR001','L2')))
+        q=Queue(g,CFG.warehouse,read_only=True)
+        user=USERS[0]
+        q.pull(user)
+        def evt(action,st=None,value=''):
+            st=st or {}
+            return q.event(Event(action=action,value=value,location=st.get('location'),revision=st.get('revision',0)),user)
+        a=evt('next')
+        a=evt('scan',a,'AR001')
+        a=evt('scan',a,'L1')
+        a=evt('finish',a)
+        self.assertEqual(a['attempt'],2)
+        a=evt('scan',a,'L1')
+        a=evt('finish',a)
+        self.assertTrue(a['completed'])
+        self.assertEqual(a['completion']['attempts'],2)
+        self.assertIn('NOT posted',a['message'])
+        self.assertEqual(g.submissions,[])
+
+    def test_matched_only_gateway_defense_and_outbound_ack(self):
+        calls=[]
+        def handler(req):
+            import json
+            body=json.loads(req.content)
+            calls.append(body)
+            self.assertEqual(req.headers['Authorization'],'Bearer abc')
+            self.assertEqual(req.headers['Idempotency-Key'],body['event_id'])
+            return httpx.Response(200,json={'accepted':True,'event_id':body['event_id']})
+        g=Gateway(replace(CFG,matched_only=True),httpx.Client(transport=httpx.MockTransport(handler)))
+        body={'event':'location.completed','event_id':'evt1','warehouse':'wmwhse5',
+              'location':'AR001','count':2,'tasks':rows(('AR001','L1'),('AR001','L2')),
+              'counted':['L1','L2'],'moves':[],'missing':[],'found':{}}
+        for changes in ({'counted':['L1']},{'found':{'X':'UNKNOWN'}},{'missing':['L2']},
+                        {'moves':[{'kind':'MISSING','id':'L2'}]},{'counted':['L1','L2','X']},
+                        {'tasks':rows(('AR001','L1'),('AR001',''))},{'warehouse':'wmwhse6'}):
+            with self.assertRaises(GatewayError):g.submit('abc',{**body,**changes})
+        self.assertEqual(calls,[])
+        self.assertTrue(g.submit('abc',body)['accepted'])
+        self.assertEqual(len(calls),1)
+
     def test_ack_required(self):
         g=Gateway(CFG,httpx.Client(transport=httpx.MockTransport(lambda req:httpx.Response(200,json={'accepted':True,'event_id':'wrong'}))))
         with self.assertRaises(GatewayError):g.submit('abc',{'event_id':'expected'})

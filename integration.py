@@ -1,8 +1,36 @@
 """Delegated Infor ION API calls. No credentials/data written to disk."""
 import re, json
+from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from urllib.parse import quote
 import httpx
+
+def is_fully_matched(body,warehouse):
+    """Only exact membership of every eligible task LPN may be posted."""
+    if not isinstance(body,dict) or body.get('event')!='location.completed' or body.get('warehouse')!=warehouse:
+        return False
+    loc=body.get('location')
+    tasks=body.get('tasks')
+    counted=body.get('counted')
+    if (not isinstance(loc,str) or not loc or not isinstance(tasks,list) or not tasks
+        or not isinstance(counted,list) or body.get('count')!=len(tasks)
+        or body.get('missing')!=[] or body.get('found')!={} or body.get('moves')!=[]):
+        return False
+    expected=set()
+    keys=set()
+    for t in tasks:
+        if not isinstance(t,dict):return False
+        lpn=t.get('fromid')
+        key=t.get('taskdetailkey')
+        if (not isinstance(lpn,str) or not lpn.strip() or lpn!=lpn.strip()
+            or not isinstance(key,str) or not key or key in keys
+            or t.get('fromloc')!=loc or str(t.get('whseid','')).lower()!=warehouse.lower()
+            or t.get('tasktype')!='CC' or t.get('status')!='0'):
+            return False
+        expected.add(lpn)
+        keys.add(key)
+    return (all(isinstance(x,str) for x in counted) and len(set(counted))==len(counted)
+            and set(counted)==expected)
 
 class GatewayError(Exception):
     def __init__(self, message, status=502):
@@ -13,6 +41,9 @@ class Gateway:
     def __init__(self, cfg, client=None):
         self.cfg=cfg
         self.client=client or httpx.Client(timeout=httpx.Timeout(20,connect=5),follow_redirects=False,trust_env=False)
+
+    def for_warehouse(self, warehouse):
+        return Gateway(replace(self.cfg,warehouse=warehouse),self.client)
 
     def _json(self, method, url, **kwargs):
         try:
@@ -58,6 +89,9 @@ class Gateway:
         return normalize(rows,self.cfg.warehouse)
 
     def submit(self,token,body):
+        if self.cfg.read_only: raise GatewayError('Inbound-only mode: WMS submission disabled.',403)
+        if self.cfg.matched_only and not is_fully_matched(body,self.cfg.warehouse):
+            raise GatewayError('Matched-only mode: variance or incomplete task snapshot cannot be submitted.',403)
         # Approved location-level receiver must map LPN presence/variance
         # into WMS transactions, revalidate the WMS snapshot, and deduplicate
         # the stable event ID. No guessed inventory adjustment is executed.

@@ -1,5 +1,5 @@
 # Verification
-- 25 offline Python regression tests passed (mock Infor/ION/WMS; no live WMS calls).
+- 35 offline Python regression tests passed (mock Infor/ION/WMS; no live WMS calls).
 - Original apply() comparison: only Admin-related message/exception helper and local-completion wording changed; counting and recount algorithms unchanged.
 - JavaScript syntax check passed with node --check.
 - No SQLite imports or database creation in runtime source.
@@ -9,3 +9,7 @@
 - Non-blank LPN update: mixed valid/blank/missing/null/whitespace tasks and all-blank responses tested; blank-only locations excluded.
 
 - Optional role update: explicit opt-in, same-tenant identity enforcement, denied WMS read access blocks login, and successful read check never imports tasks.
+
+- Inbound-only and warehouse selection: no result API call, simulated recount, isolated queues, server-validated warehouse allowlist and delegated read access, stale warehouse actions blocked.
+
+- Matched-only outbound: mocked acknowledgement with delegated token and idempotency header, exact final match after recount, missing/known extra/unknown/fourth-pass variance deferral, no speculative LOSTCASE moves, fresh pull of deferred work, outbound gateway independently rejects variance payloads.

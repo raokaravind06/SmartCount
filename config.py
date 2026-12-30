@@ -27,6 +27,13 @@ class Config:
     revoke_url: str = ''
     portal_origin: str = ''
     allow_all_authenticated: bool = False
+    read_only: bool = True
+    warehouses: tuple[str,...] = ()
+    matched_only: bool = True
+
+    @property
+    def allowed_warehouses(self):
+        return self.warehouses or (self.warehouse,)
 
     @property
     def redirect_uri(self):
@@ -40,8 +47,21 @@ class Config:
             return v
         def url(name, origin=False):
             return https_url(get(name),name,origin)
-        wh=get('WMS_WAREHOUSE')
-        if not re.fullmatch('[A-Za-z0-9_-]{1,48}',wh): raise ValueError('Invalid WMS_WAREHOUSE')
+        codes=os.getenv('WMS_WAREHOUSES','').strip()
+        warehouses=tuple(v.strip() for v in codes.split(',')) if codes else (get('WMS_WAREHOUSE'),)
+        if (not 1<=len(warehouses)<=50 or any(not re.fullmatch('[A-Za-z0-9_-]{1,48}',v) for v in warehouses)
+                or len({v.lower() for v in warehouses})!=len(warehouses)):
+            raise ValueError('Invalid or duplicate warehouse codes')
+        wh=warehouses[0]
+        read_only_raw=os.getenv('SMARTCOUNT_READ_ONLY','true').strip().lower()
+        if read_only_raw not in ('true','false'):
+            raise ValueError('Invalid SMARTCOUNT_READ_ONLY; use true or false')
+        read_only=read_only_raw=='true'
+        matched_only_raw=os.getenv('SMARTCOUNT_MATCHED_ONLY','true').strip().lower()
+        if matched_only_raw not in ('true','false'):
+            raise ValueError('Invalid SMARTCOUNT_MATCHED_ONLY; use true or false')
+        matched_only=matched_only_raw=='true'
+        submit_url='' if read_only else url('WMS_RESULT_URL')
         revoke=os.getenv('INFOR_REVOKE_URL','').strip()
         portal=os.getenv('INFOR_PORTAL_ORIGIN','').strip()
         allow_all_raw=os.getenv('INFOR_ALLOW_ALL_AUTHENTICATED','false').strip().lower()
@@ -52,6 +72,6 @@ class Config:
         return cls(url('SMARTCOUNT_ORIGIN',True),url('INFOR_AUTHORIZE_URL'),url('INFOR_TOKEN_URL'),
                    get('INFOR_CLIENT_ID'),get('INFOR_CLIENT_SECRET'),url('INFOR_IDENTITY_URL'),
                    get('INFOR_TENANT'),role,wh,url('WMS_BASE_URL').rstrip('/'),
-                   url('WMS_RESULT_URL'),os.getenv('INFOR_SCOPE','').strip(),os.getenv('INFOR_PKCE','true').lower()=='true',
+                   submit_url,os.getenv('INFOR_SCOPE','').strip(),os.getenv('INFOR_PKCE','true').lower()=='true',
                    https_url(revoke,'INFOR_REVOKE_URL') if revoke else '',
-                   https_url(portal,'INFOR_PORTAL_ORIGIN',True) if portal else '',allow_all)
+                   https_url(portal,'INFOR_PORTAL_ORIGIN',True) if portal else '',allow_all,read_only,warehouses,matched_only)
